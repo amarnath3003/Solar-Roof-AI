@@ -294,7 +294,7 @@ def make_obstacle(mask: np.ndarray, confidence: float, source: str, label: str, 
 def contrast_obstacles(gray: np.ndarray, roof: np.ndarray, req: DetectionRequest, ctx: PixelToGeoContext,
                        prefix: str, blocked: np.ndarray | None = None) -> list[Obstacle]:
     roof_area = cv2.countNonZero(roof)
-    if roof_area < 300:
+    if roof_area < 300 or req.max_obstacles == 0:
         return []
     size = math.sqrt(roof_area)
     smoothed = cv2.GaussianBlur(gray, (3, 3), 0.65)
@@ -363,11 +363,8 @@ def detail_fallback(result: DetectionResponse, req: DetectionRequest, image: np.
         mask = cv2.fillPoly(np.zeros_like(union), [np.array(pixels, np.int32)], 255)
         plane.roof_lines = roof_lines(gray, mask, [], ctx, plane.id)
         union |= mask
-    # Use full obstacle outlines when the compact contrast detector has supporting evidence.
-    detailed = contrast_obstacles(gray, union, req, ctx, "cv")
-    if detailed:
-        result.obstacles = detailed
+    result.obstacles = contrast_obstacles(gray, union, req, ctx, "cv")
     result.metadata.filtered_obstacles = len(result.obstacles)
-    result.metadata.obstacle_candidates = max(result.metadata.obstacle_candidates, len(result.obstacles))
+    result.metadata.obstacle_candidates = len(result.obstacles)
     result.metadata.processing_ms = int((time.perf_counter() - started) * 1000)
     return result

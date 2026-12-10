@@ -8,6 +8,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from ml.vectorize import clean_polygon_ring, polygon_area_px
+
 logger = logging.getLogger(__name__)
 
 # Single source of truth for the (approximation-grade) obstacle height model,
@@ -22,8 +24,6 @@ from app.schemas.detection import (
     DetectionMetadata,
     DetectionRequest,
     DetectionResponse,
-    Obstacle,
-    PointGeometry,
     PolygonGeometry,
     RoofPlane,
 )
@@ -45,7 +45,6 @@ class RoofCandidate:
     plane: RoofPlane
     bbox: tuple[int, int, int, int]
     score: float
-    contour: np.ndarray
     centroid: tuple[float, float]
 
 
@@ -167,19 +166,6 @@ def _roof_mask(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return opened, edges
 
 
-def _obstacle_mask(gray: np.ndarray) -> np.ndarray:
-    kernel_large = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
-    blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel_large)
-    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel_large)
-    combined = cv2.addWeighted(blackhat, 0.7, tophat, 0.3, 0)
-
-    _, mask = cv2.threshold(combined, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)), iterations=1)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)), iterations=1)
-
-    return mask
-
-
 def _image_quality_score(gray: np.ndarray) -> float:
     laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     normalized = max(0.0, min(1.0, laplacian_var / 600.0))
@@ -272,10 +258,8 @@ def _analyze_snapshot_opencv(
 ) -> DetectionResponse:
     gray = _prepare_grayscale(image)
     roof_candidate_mask, edge_map = _roof_mask(gray)
-    obstacle_candidate_mask = _obstacle_mask(gray)
 
     roof_contours, _ = cv2.findContours(roof_candidate_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    obstacle_contours, _ = cv2.findContours(obstacle_candidate_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     ctx = PixelToGeoContext(
         width=source_width,
@@ -367,10 +351,10 @@ def _analyze_snapshot_opencv(
 
         pitch_deg, aspect_deg = _estimate_slope(gray, contour)
 
-        points_px = [(float(p[0][0]), float(p[0][1])) for p in approx]
-        ring = [_pixel_to_geo(point, ctx) for point in points_px]
-        if len(ring) < 4:
+        points_px = clean_polygon_ring([(float(x), float(y)) for x, y in approx.reshape(-1, 2)])
+        if not points_px or len(points_px) < 4:
             continue
+        ring = [_pixel_to_geo(point, ctx) for point in points_px]
         ring.append(ring[0])
 
         candidate_roof_planes.append(
@@ -380,12 +364,11 @@ def _analyze_snapshot_opencv(
                     confidence=round(confidence, 3),
                     estimated_pitch_degrees=pitch_deg,
                     aspect_degrees=aspect_deg,
-                    area_sq_m=round(_area_px_to_sq_m(area, req, source_width, source_height), 2),
+                    area_sq_m=round(_area_px_to_sq_m(polygon_area_px(points_px), req, source_width, source_height), 2),
                     geometry=PolygonGeometry(coordinates=[ring]),
                 ),
                 bbox=(x, y, w, h),
                 score=ranking_score,
-                contour=contour,
                 centroid=centroid,
             )
         )
@@ -394,7 +377,6 @@ def _analyze_snapshot_opencv(
 
     roof_planes: list[RoofPlane] = []
     selected_bboxes: list[tuple[int, int, int, int]] = []
-    selected_contours: list[np.ndarray] = []
     primary_bbox: tuple[int, int, int, int] | None = None
     primary_centroid: tuple[float, float] | None = None
 
@@ -413,7 +395,6 @@ def _analyze_snapshot_opencv(
 
         selected_bboxes.append(bbox)
         roof_planes.append(plane)
-        selected_contours.append(candidate.contour)
         if primary_bbox is None:
             primary_bbox = bbox
             primary_centroid = candidate.centroid
@@ -421,88 +402,13 @@ def _analyze_snapshot_opencv(
         if len(roof_planes) >= req.max_roof_planes:
             break
 
-    candidate_obstacles: list[tuple[Obstacle, float]] = []
-    roof_focus_mask = np.zeros(gray.shape, dtype=np.uint8)
-    if selected_contours:
-        cv2.drawContours(roof_focus_mask, selected_contours, -1, 255, thickness=-1)
-        roof_focus_mask = cv2.dilate(
-            roof_focus_mask,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)),
-            iterations=1,
-        )
-
-    for contour in obstacle_contours:
-        area = cv2.contourArea(contour)
-        if area < req.min_obstacle_area_px or area > (req.min_roof_area_px * 0.30):
-            continue
-
-        if _contour_touches_border(contour, source_width, source_height):
-            continue
-
-        perimeter = cv2.arcLength(contour, True)
-        if perimeter <= 0:
-            continue
-        circularity = float((4.0 * math.pi * area) / max(perimeter * perimeter, 1.0))
-        if circularity < 0.08:
-            continue
-
-        m = cv2.moments(contour)
-        if m["m00"] == 0:
-            continue
-
-        c_x = float(m["m10"] / m["m00"])
-        c_y = float(m["m01"] / m["m00"])
-
-        if selected_contours:
-            px = int(round(c_x))
-            py = int(round(c_y))
-            px = max(0, min(source_width - 1, px))
-            py = max(0, min(source_height - 1, py))
-            if roof_focus_mask[py, px] == 0:
-                continue
-
-        location = _pixel_to_geo((c_x, c_y), ctx)
-
-        x, y, w, h = cv2.boundingRect(contour)
-        roi = gray[y : y + h, x : x + w]
-        contrast = 0.0 if roi.size == 0 else float(np.std(roi) / 80.0)
-        confidence = max(0.1, min(1.0, 0.25 + min(contrast, 0.7) * 0.50 + min(circularity, 1.0) * 0.15))
-        if confidence < req.obstacle_confidence_threshold:
-            continue
-
-        estimated_height = _estimate_obstacle_height_m(area)
-
-        candidate_obstacles.append(
-            (
-                Obstacle(
-                    id=f"obstacle_{uuid.uuid4().hex[:8]}",
-                    confidence=round(confidence, 3),
-                    obstacle_type="rooftop-obstacle",
-                    estimated_height_m=round(estimated_height, 2),
-                    geometry=PointGeometry(coordinates=location),
-                ),
-                confidence,
-            )
-        )
-
-    candidate_obstacles.sort(key=lambda item: item[1], reverse=True)
-    obstacles = [obstacle for obstacle, _ in candidate_obstacles[: req.max_obstacles]]
-
     if len(candidate_roof_planes) > req.max_roof_planes:
         warning_codes.append("TRUNCATED_ROOF_PLANES")
         warnings.append("Roof detections were truncated by max_roof_planes.")
 
-    if len(candidate_obstacles) > req.max_obstacles:
-        warning_codes.append("TRUNCATED_OBSTACLES")
-        warnings.append("Obstacle detections were truncated by max_obstacles.")
-
     if roof_contours and not candidate_roof_planes:
         warning_codes.append("FILTERED_ROOF_CANDIDATES")
         warnings.append("Roof candidates were detected but filtered by quality thresholds.")
-
-    if obstacle_contours and not obstacles:
-        warning_codes.append("FILTERED_OBSTACLE_CANDIDATES")
-        warnings.append("Obstacle candidates were detected but filtered by quality thresholds.")
 
     if not roof_planes:
         warning_codes.append("NO_ROOF_PLANES")
@@ -518,9 +424,9 @@ def _analyze_snapshot_opencv(
     metadata = DetectionMetadata(
         processing_ms=elapsed_ms,
         roof_candidates=len(roof_contours),
-        obstacle_candidates=len(obstacle_contours),
+        obstacle_candidates=0,
         filtered_roof_planes=len(roof_planes),
-        filtered_obstacles=len(obstacles),
+        filtered_obstacles=0,
         model="opencv-edge-segmentation-v3-center-prior",
         image_quality=image_quality,
         input_width=source_width,
@@ -530,7 +436,7 @@ def _analyze_snapshot_opencv(
         estimated_metrics=["estimated_pitch_degrees", "aspect_degrees", "estimated_height_m"],
     )
 
-    return DetectionResponse(roof_planes=roof_planes, obstacles=obstacles, metadata=metadata)
+    return DetectionResponse(roof_planes=roof_planes, obstacles=[], metadata=metadata)
 
 
 def analyze_snapshot(req: DetectionRequest) -> DetectionResponse:

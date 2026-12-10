@@ -78,7 +78,7 @@ def mask_to_polygon(
         if regularized is not None and len(regularized) >= 3:
             ring = regularized
 
-    ring = _shapely_clean(ring)
+    ring = clean_polygon_ring(ring)
     if ring is None or len(ring) < 3:
         return None
 
@@ -205,8 +205,8 @@ def _dedupe(pts: Sequence[Point], tol: float = 0.75) -> List[Point]:
     return out
 
 
-def _shapely_clean(ring: List[Point]) -> Optional[List[Point]]:
-    """Best-effort validity fix; degrades gracefully if shapely is absent."""
+def clean_polygon_ring(ring: List[Point]) -> Optional[List[Point]]:
+    """Return the open exterior of the largest valid part of a pixel ring."""
 
     try:
         from shapely.geometry import Polygon
@@ -218,17 +218,21 @@ def _shapely_clean(ring: List[Point]) -> Optional[List[Point]]:
         poly = Polygon(ring)
         if not poly.is_valid:
             poly = make_valid(poly)
-        if poly.geom_type == "MultiPolygon":
-            poly = max(poly.geoms, key=lambda g: g.area)
-        if poly.geom_type != "Polygon" or poly.is_empty:
-            return ring
+        if poly.geom_type in ("MultiPolygon", "GeometryCollection"):
+            poly = max(
+                (part for part in poly.geoms if part.geom_type == "Polygon"),
+                key=lambda part: part.area,
+                default=None,
+            )
+        if poly is None or poly.geom_type != "Polygon" or poly.is_empty:
+            return None
         coords = list(poly.exterior.coords)
         if len(coords) >= 2 and coords[0] == coords[-1]:
             coords = coords[:-1]
         cleaned = _dedupe([(float(x), float(y)) for x, y in coords])
-        return cleaned if len(cleaned) >= 3 else ring
+        return cleaned if len(cleaned) >= 3 else None
     except Exception:
-        return ring
+        return None
 
 
 def polygon_area_px(ring: Sequence[Point]) -> float:

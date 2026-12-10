@@ -4,6 +4,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pytest
+from shapely.geometry import shape
 
 from app.schemas.detection import DetectionRequest
 from app.services import ml_detector
@@ -68,12 +69,15 @@ def test_analyze_snapshot_rejects_invalid_snapshot_payload() -> None:
         analyze_snapshot(request)
 
 
-def test_opencv_recovers_the_sample_roof_from_textured_surroundings(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("left,top,right,bottom", [(118, 204, 682, 570), (94, 161, 707, 558)])
+def test_opencv_recovers_the_sample_roof_from_textured_surroundings(
+    monkeypatch: pytest.MonkeyPatch, left: int, top: int, right: int, bottom: int,
+) -> None:
     monkeypatch.setattr(ml_detector, "model_available", lambda: False)
     path = Path(__file__).resolve().parents[2] / "frontend" / "public" / "sample.webp"
     image = cv2.imread(str(path))
     assert image is not None
-    image = cv2.resize(image, (800, 800), interpolation=cv2.INTER_AREA)[204:570, 118:682]
+    image = cv2.resize(image, (800, 800), interpolation=cv2.INTER_AREA)[top:bottom, left:right]
     height, width = image.shape[:2]
     payload = _request_payload(_encode_png(image), width, height)
     payload.update(
@@ -86,6 +90,7 @@ def test_opencv_recovers_the_sample_roof_from_textured_surroundings(monkeypatch:
 
     assert result.roof_planes
     roof = result.roof_planes[0]
+    assert shape(roof.geometry.model_dump()).is_valid
     ring = np.array([
         (
             round(width * (lng - request.bounds.west) / (request.bounds.east - request.bounds.west)),
@@ -94,11 +99,12 @@ def test_opencv_recovers_the_sample_roof_from_textured_surroundings(monkeypatch:
         for lng, lat in roof.geometry.coordinates[0]
     ], np.int32)
     expected_ring = np.array([[167, 306], [600, 246], [635, 461], [510, 479], [504, 437], [191, 479]])
-    expected_ring -= (118, 204)
+    expected_ring -= (left, top)
     detected = cv2.fillPoly(np.zeros((height, width), np.uint8), [ring], 255)
     expected = cv2.fillPoly(np.zeros_like(detected), [expected_ring], 255)
     assert cv2.countNonZero(detected & expected) / cv2.countNonZero(detected | expected) >= 0.85
     assert roof.roof_lines
+    assert all(obstacle.footprint is not None for obstacle in result.obstacles)
 
 
 def test_analyze_snapshot_prioritizes_center_house_region(monkeypatch: pytest.MonkeyPatch) -> None:
