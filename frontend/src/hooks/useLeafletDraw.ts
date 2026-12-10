@@ -2,7 +2,6 @@ import { mapPalette } from "@/lib/mapPalette";
 import { canCloseTrace, canTraceTo } from "@/lib/traceGeometry";
 import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
-import "leaflet-draw";
 import circle from "@turf/circle";
 import {
   samplePoint,

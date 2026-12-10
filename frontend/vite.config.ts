@@ -9,7 +9,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          mapping: ["leaflet", "leaflet-draw"],
+          mapping: ["leaflet"],
           geometry: [
             "@turf/difference",
             "@turf/buffer",
