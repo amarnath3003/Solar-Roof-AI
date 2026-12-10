@@ -38,10 +38,10 @@
     "@types/node": "^25.5.0",
     "@types/react": "18.2.38",
     "@types/react-dom": "18.2.15",
-    "@vitejs/plugin-react": "4.3.4",
+    "@vitejs/plugin-react": "4.7.0",
     "typescript": "5.6.3",
-    "vite": "5.4.11",
-    "vitest": "^2.1.9"
+    "vite": "6.4.6",
+    "vitest": "4.1.12"
   },
   "scripts": {
     "dev": "vite",
