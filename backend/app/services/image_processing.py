@@ -231,6 +231,36 @@ def _center_prior(centroid: tuple[float, float], width: int, height: int) -> flo
     return float(math.exp(-((norm_dist * norm_dist) / (2.0 * sigma * sigma))))
 
 
+def _central_material_contour(image: np.ndarray) -> np.ndarray | None:
+    """Recover a connected roof surface when texture merges the edge mask."""
+    height, width = image.shape[:2]
+    short_edge = min(height, width)
+    if short_edge < 24:
+        return None
+
+    lab = cv2.cvtColor(cv2.GaussianBlur(image, (5, 5), 0), cv2.COLOR_BGR2LAB)
+    x, y = width // 2, height // 2
+    radius = max(2, round(short_edge * 0.04))
+    center = np.s_[y - radius : y + radius, x - radius : x + radius]
+    material = np.median(lab[center], axis=(0, 1)).astype(np.float32)
+    # Luminance varies across the roof pitch. Give chroma differences more
+    # weight so the connected component stops at vegetation and other surfaces.
+    difference = (lab.astype(np.float32) - material) * np.array([0.7, 1.3, 1.3], np.float32)
+    distance = np.sqrt(np.sum(difference * difference, axis=2))
+    tolerance = float(np.clip(np.percentile(distance[center], 70) + 5, 8, 14))
+    mask = cv2.inRange(distance, 0, tolerance)
+    gap = max(2, min(12, round(short_edge * 0.012)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * gap + 1, 2 * gap + 1))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    return next((
+        contour for contour in contours
+        if cv2.pointPolygonTest(contour, (x, y), False) >= 0
+        and cv2.contourArea(contour) >= 0.06 * width * height
+        and not _contour_touches_border(contour, width, height)
+    ), None)
+
+
 def _analyze_snapshot_opencv(
     req: DetectionRequest,
     image: np.ndarray,
@@ -260,7 +290,16 @@ def _analyze_snapshot_opencv(
 
     candidate_roof_planes: list[RoofCandidate] = []
 
-    for contour in roof_contours:
+    for contour in [*roof_contours, None]:
+        material_recovery = contour is None
+        if material_recovery:
+            if candidate_roof_planes:
+                break
+            contour = _central_material_contour(image)
+            if contour is None:
+                break
+            roof_contours = (*roof_contours, contour)
+
         area = cv2.contourArea(contour)
         if area < req.min_roof_area_px:
             continue
@@ -280,7 +319,10 @@ def _analyze_snapshot_opencv(
         if perimeter <= 0:
             continue
 
-        approx = cv2.approxPolyDP(contour, req.simplify_epsilon_ratio * perimeter, True)
+        epsilon = req.simplify_epsilon_ratio * perimeter
+        if material_recovery:
+            epsilon = min(epsilon, max(1.5, min(7.0, perimeter * 0.004)))
+        approx = cv2.approxPolyDP(contour, epsilon, True)
         if len(approx) < 4:
             continue
 

@@ -533,7 +533,7 @@ function Studio({
       if (!live.current || id !== run.current) return;
       if (!result.roofPlanes.length)
         throw Error(
-          "No outline found. Try a tighter box or lower the confidence threshold.",
+          "No outline found. Box the entire roof with space around the edges, or lower the confidence threshold.",
         );
       setCandidate(0);
       setDetection(result);
@@ -1151,12 +1151,12 @@ function Studio({
                       choose(
                         L.latLngBounds(
                           active.containerPointToLatLng([
-                            size.x * 0.22,
-                            size.y * 0.3,
+                            size.x * 0.1,
+                            size.y * 0.16,
                           ]),
                           active.containerPointToLatLng([
-                            size.x * 0.78,
-                            size.y * 0.7,
+                            size.x * 0.9,
+                            size.y * 0.84,
                           ]),
                         ),
                       );

@@ -1,4 +1,5 @@
 import base64
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -65,6 +66,39 @@ def test_analyze_snapshot_rejects_invalid_snapshot_payload() -> None:
 
     with pytest.raises(ValueError):
         analyze_snapshot(request)
+
+
+def test_opencv_recovers_the_sample_roof_from_textured_surroundings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ml_detector, "model_available", lambda: False)
+    path = Path(__file__).resolve().parents[2] / "frontend" / "public" / "sample.webp"
+    image = cv2.imread(str(path))
+    assert image is not None
+    image = cv2.resize(image, (800, 800), interpolation=cv2.INTER_AREA)[204:570, 118:682]
+    height, width = image.shape[:2]
+    payload = _request_payload(_encode_png(image), width, height)
+    payload.update(
+        roof_confidence_threshold=0.4,
+        min_roof_solidity=0.72,
+        min_roof_rectangularity=0.25,
+    )
+    request = DetectionRequest(**payload)
+    result = analyze_snapshot(request)
+
+    assert result.roof_planes
+    roof = result.roof_planes[0]
+    ring = np.array([
+        (
+            round(width * (lng - request.bounds.west) / (request.bounds.east - request.bounds.west)),
+            round(height * (request.bounds.north - lat) / (request.bounds.north - request.bounds.south)),
+        )
+        for lng, lat in roof.geometry.coordinates[0]
+    ], np.int32)
+    expected_ring = np.array([[167, 306], [600, 246], [635, 461], [510, 479], [504, 437], [191, 479]])
+    expected_ring -= (118, 204)
+    detected = cv2.fillPoly(np.zeros((height, width), np.uint8), [ring], 255)
+    expected = cv2.fillPoly(np.zeros_like(detected), [expected_ring], 255)
+    assert cv2.countNonZero(detected & expected) / cv2.countNonZero(detected | expected) >= 0.85
+    assert roof.roof_lines
 
 
 def test_analyze_snapshot_prioritizes_center_house_region(monkeypatch: pytest.MonkeyPatch) -> None:
