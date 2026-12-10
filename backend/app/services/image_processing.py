@@ -37,6 +37,7 @@ class PixelToGeoContext:
     south: float
     east: float
     north: float
+    projection: str = "geographic"
 
 
 @dataclass
@@ -54,11 +55,14 @@ def _decode_image(snapshot_base64: str) -> np.ndarray:
         payload = payload.split(",", 1)[1]
 
     try:
-        raw = base64.b64decode(payload)
+        raw = base64.b64decode(payload, validate=True)
     except Exception as exc:
         raise ValueError("Invalid base64 snapshot payload") from exc
 
-    image = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    try:
+        image = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except cv2.error as exc:
+        raise ValueError("Unable to decode snapshot image") from exc
     if image is None:
         raise ValueError("Unable to decode snapshot image")
     return image
@@ -67,7 +71,13 @@ def _decode_image(snapshot_base64: str) -> np.ndarray:
 def _pixel_to_geo(point: tuple[float, float], ctx: PixelToGeoContext) -> list[float]:
     x, y = point
     lng = ctx.west + (x / float(ctx.width)) * (ctx.east - ctx.west)
-    lat = ctx.north - (y / float(ctx.height)) * (ctx.north - ctx.south)
+    fraction = y / ctx.height
+    if ctx.projection == "web-mercator":
+        north = math.asinh(math.tan(math.radians(ctx.north)))
+        south = math.asinh(math.tan(math.radians(ctx.south)))
+        lat = math.degrees(math.atan(math.sinh(north + fraction * (south - north))))
+    else:
+        lat = ctx.north + fraction * (ctx.south - ctx.north)
     return [float(lng), float(lat)]
 
 
@@ -244,6 +254,7 @@ def _analyze_snapshot_opencv(
         south=req.bounds.south,
         east=req.bounds.east,
         north=req.bounds.north,
+        projection=req.projection,
     )
     image_area = float(source_width * source_height)
 
@@ -500,7 +511,7 @@ def analyze_snapshot(req: DetectionRequest) -> DetectionResponse:
         from app.services.ml_detector import analyze_snapshot_ml, model_available
 
         if model_available():
-            return analyze_snapshot_ml(
+            result = analyze_snapshot_ml(
                 req=req,
                 image=image,
                 source_width=source_width,
@@ -509,12 +520,18 @@ def analyze_snapshot(req: DetectionRequest) -> DetectionResponse:
                 warning_codes=warning_codes,
                 warnings=warnings,
             )
+            if result.roof_planes or "NO_ROOF_PLANES" not in result.metadata.warning_codes:
+                return result
+            warning_codes = [code for code in warning_codes if code != "NO_ROOF_PLANES"]
+            warnings = [warning for warning in warnings if not warning.startswith("No high-confidence")]
+            warning_codes.append("ML_EMPTY")
+            warnings.append("The model found no usable roof. Showing image-based candidates.")
     except Exception:
         logger.exception("ML detection pipeline failed; falling back to OpenCV")
         warning_codes.append("ML_FALLBACK")
         warnings.append("Local ML model failed to run; fell back to the OpenCV pipeline.")
 
-    return _analyze_snapshot_opencv(
+    result = _analyze_snapshot_opencv(
         req=req,
         image=image,
         source_width=source_width,
@@ -523,3 +540,6 @@ def analyze_snapshot(req: DetectionRequest) -> DetectionResponse:
         warning_codes=warning_codes,
         warnings=warnings,
     )
+
+    from app.services.roof_refinement import detail_fallback
+    return detail_fallback(result, req, image, started)

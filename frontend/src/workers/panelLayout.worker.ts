@@ -1,95 +1,31 @@
-/// <reference lib="webworker" />
-
-import { autoPackPanels, autoPackPanelsToCapacity } from "../lib/panelLayout";
+import { autoPackPanelsToCapacity } from "../lib/panelLayout";
 import type { SolarHeatmap } from "../lib/solarHeatmap";
 import type { PanelLayoutContext, PanelTypeId } from "../types";
-
-type AutoPackPayload = {
+export type Request = {
   context: PanelLayoutContext;
-  panelTypeId: PanelTypeId;
-  alignmentAngleDegrees: number;
-  maxPanels: number;
-  solarHeatmap: SolarHeatmap | null;
+  model: PanelTypeId;
+  angle: number;
+  heat: SolarHeatmap | null;
 };
-
-type CapacityPayload = {
-  context: PanelLayoutContext;
-  panelTypeId: PanelTypeId;
-  alignmentAngleDegrees: number;
-};
-
-type WorkerRequest =
-  | {
-      requestId: number;
-      task: "auto-pack";
-      payload: AutoPackPayload;
-    }
-  | {
-      requestId: number;
-      task: "capacity";
-      payload: CapacityPayload;
-    };
-
-type WorkerSuccessResponse = {
-  requestId: number;
-  ok: true;
-  durationMs: number;
-  payload: unknown;
-};
-
-type WorkerErrorResponse = {
-  requestId: number;
-  ok: false;
-  error: string;
-};
-
-type WorkerResponse = WorkerSuccessResponse | WorkerErrorResponse;
-
-const scope = self as DedicatedWorkerGlobalScope;
-
-scope.onmessage = (event: MessageEvent<WorkerRequest>) => {
-  const { requestId, task, payload } = event.data;
-
+self.onmessage = ({ data }: MessageEvent<Request>) => {
   try {
-    const start = performance.now();
-
-    if (task === "auto-pack") {
-      const result = autoPackPanels(payload.context, payload.panelTypeId, payload.alignmentAngleDegrees, {
-        maxPanels: payload.maxPanels,
-        solarHeatmap: payload.solarHeatmap,
-      });
-
-      const response: WorkerSuccessResponse = {
-        requestId,
-        ok: true,
-        durationMs: performance.now() - start,
-        payload: result,
-      };
-
-      scope.postMessage(response satisfies WorkerResponse);
-      return;
-    }
-
-    const capacity = autoPackPanelsToCapacity(payload.context, payload.panelTypeId, payload.alignmentAngleDegrees);
-
-    const response: WorkerSuccessResponse = {
-      requestId,
-      ok: true,
-      durationMs: performance.now() - start,
-      payload: capacity,
-    };
-
-    scope.postMessage(response satisfies WorkerResponse);
+    const result = autoPackPanelsToCapacity(
+      data.context,
+      data.model,
+      data.angle,
+      {
+        fixedOrientation: true,
+        panelGapMeters: 0.08,
+        solarHeatmap: data.heat?.isUniform ? null : data.heat,
+      },
+    );
+    self.postMessage({ panels: result.panels });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Panel layout worker failed.";
-    const response: WorkerErrorResponse = {
-      requestId,
-      ok: false,
-      error: message,
-    };
-
-    scope.postMessage(response satisfies WorkerResponse);
+    self.postMessage({
+      error:
+        error instanceof Error
+          ? error.message
+          : "Layout failed. Check the roof outline.",
+    });
   }
 };
-
-export {};

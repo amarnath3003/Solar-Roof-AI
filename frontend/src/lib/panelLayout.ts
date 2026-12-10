@@ -6,12 +6,22 @@ import booleanIntersects from "@turf/boolean-intersects";
 import turfBuffer from "@turf/buffer";
 import turfCircle from "@turf/circle";
 import centerOfMass from "@turf/center-of-mass";
-import { point, polygon } from "@turf/helpers";
+import { lineString, point, polygon } from "@turf/helpers";
 import type { SolarHeatmap } from "@/lib/solarHeatmap";
-import { Coordinates, ObstacleMarker, PanelLayoutContext, PanelTypeDefinition, PanelTypeId, RoofElement } from "@/types";
+import {
+  Coordinates,
+  ObstacleMarker,
+  PanelLayoutContext,
+  PanelTypeDefinition,
+  PanelTypeId,
+  RoofElement,
+} from "@/types";
 
 type SupportedLayoutFeature = GeoJSON.Feature<
-  GeoJSON.Polygon | GeoJSON.MultiPolygon | GeoJSON.LineString | GeoJSON.MultiLineString
+  | GeoJSON.Polygon
+  | GeoJSON.MultiPolygon
+  | GeoJSON.LineString
+  | GeoJSON.MultiLineString
 >;
 
 export type PanelPlacementFailure =
@@ -36,6 +46,7 @@ export interface AutoPackCapacityResult extends AutoPackPanelsResult {
 }
 
 export interface AutoPackPanelsOptions {
+  fixedOrientation?: boolean;
   maxPanels?: number;
   panelGapMeters?: number;
   solarHeatmap?: SolarHeatmap | null;
@@ -82,7 +93,7 @@ export const PANEL_TYPES: Record<PanelTypeId, PanelTypeDefinition> = {
     label: "Large Commercial",
     widthM: 1,
     heightM: 1.98,
-    kw: 0.4,
+    kw: 0.45,
   },
 };
 
@@ -108,16 +119,25 @@ function projectToMeters([lng, lat]: number[], origin: Coordinates): XYPoint {
   };
 }
 
-function unprojectFromMeters(pointInMeters: XYPoint, origin: Coordinates): [number, number] {
+function unprojectFromMeters(
+  pointInMeters: XYPoint,
+  origin: Coordinates,
+): [number, number] {
   const originLatRadians = toRadians(origin.lat);
 
   return [
-    origin.lng + toDegrees(pointInMeters.x / (EARTH_RADIUS_METERS * Math.cos(originLatRadians))),
+    origin.lng +
+      toDegrees(
+        pointInMeters.x / (EARTH_RADIUS_METERS * Math.cos(originLatRadians)),
+      ),
     origin.lat + toDegrees(pointInMeters.y / EARTH_RADIUS_METERS),
   ];
 }
 
-function rotatePoint(pointInMeters: XYPoint, clockwiseDegrees: number): XYPoint {
+function rotatePoint(
+  pointInMeters: XYPoint,
+  clockwiseDegrees: number,
+): XYPoint {
   const radians = toRadians(clockwiseDegrees);
   const cos = Math.cos(radians);
   const sin = Math.sin(radians);
@@ -128,7 +148,9 @@ function rotatePoint(pointInMeters: XYPoint, clockwiseDegrees: number): XYPoint 
   };
 }
 
-function getReferenceCenter(feature: GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon>): Coordinates {
+function getReferenceCenter(
+  feature: GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon>,
+): Coordinates {
   const [lng, lat] = centerOfMass(feature).geometry.coordinates;
   return { lat, lng };
 }
@@ -160,7 +182,7 @@ function getRingPlanarArea(ring: number[][]) {
 }
 
 function getPrimaryRoofRing(
-  primaryRoof: GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon>
+  primaryRoof: GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon>,
 ) {
   if (primaryRoof.geometry.type === "Polygon") {
     return primaryRoof.geometry.coordinates[0] ?? null;
@@ -186,7 +208,7 @@ function getPrimaryRoofRing(
 }
 
 export function getRoofOutlineAlignmentAngleDegrees(
-  primaryRoof: GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon> | null
+  primaryRoof: GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon> | null,
 ) {
   if (!primaryRoof) {
     return null;
@@ -232,12 +254,17 @@ export function getRoofOutlineAlignmentAngleDegrees(
 }
 
 function isPolygonFeature(
-  feature: SupportedLayoutFeature
+  feature: SupportedLayoutFeature,
 ): feature is GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon> {
-  return feature.geometry.type === "Polygon" || feature.geometry.type === "MultiPolygon";
+  return (
+    feature.geometry.type === "Polygon" ||
+    feature.geometry.type === "MultiPolygon"
+  );
 }
 
-function toSupportedLayoutFeature(roofElement: RoofElement): SupportedLayoutFeature | null {
+function toSupportedLayoutFeature(
+  roofElement: RoofElement,
+): SupportedLayoutFeature | null {
   const geometry = roofElement.geoJSON.geometry;
   if (!geometry) {
     return null;
@@ -259,7 +286,7 @@ function createPanelFeatureFromLocalCenter(
   localCenter: XYPoint,
   referenceCenter: Coordinates,
   panelTypeId: PanelTypeId,
-  alignmentAngleDegrees: number
+  alignmentAngleDegrees: number,
 ): GeoJSON.Feature<GeoJSON.Polygon> {
   const { widthM, heightM } = PANEL_TYPES[panelTypeId];
   const halfWidth = widthM / 2;
@@ -276,8 +303,8 @@ function createPanelFeatureFromLocalCenter(
           x: localCenter.x + corner.x,
           y: localCenter.y + corner.y,
         },
-        alignmentAngleDegrees
-      )
+        alignmentAngleDegrees,
+      ),
     )
     .map((corner) => unprojectFromMeters(corner, referenceCenter));
 
@@ -286,13 +313,13 @@ function createPanelFeatureFromLocalCenter(
     {
       panelTypeId,
       alignmentAngleDegrees,
-    }
+    },
   );
 }
 
 function getValidUsableRoof(
   primaryRoof: GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon> | null,
-  edgeBufferMeters: number
+  edgeBufferMeters: number,
 ) {
   if (!primaryRoof) {
     return null;
@@ -310,18 +337,32 @@ function getValidUsableRoof(
     return null;
   }
 
-  if (bufferedRoof.geometry.type !== "Polygon" && bufferedRoof.geometry.type !== "MultiPolygon") {
+  if (
+    bufferedRoof.geometry.type !== "Polygon" &&
+    bufferedRoof.geometry.type !== "MultiPolygon"
+  ) {
     return null;
   }
 
-  return bufferedRoof as GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon>;
+  return bufferedRoof as GeoJSON.Feature<
+    GeoJSON.Polygon | GeoJSON.MultiPolygon
+  >;
 }
 
 function isPanelInsideRoof(
   roof: GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon>,
-  panel: GeoJSON.Feature<GeoJSON.Polygon>
+  panel: GeoJSON.Feature<GeoJSON.Polygon>,
 ) {
-  return booleanContains(roof, panel);
+  const polygons =
+    roof.geometry.type === "Polygon"
+      ? [roof.geometry.coordinates]
+      : roof.geometry.coordinates;
+  return polygons.some((rings) => {
+    if (!booleanContains(polygon(rings), panel)) return false;
+    // Turf checks the vertices. Checking the boundary also catches a panel
+    // crossing a concave notch or covering an interior hole.
+    return rings.every((ring) => booleanDisjoint(panel, lineString(ring)));
+  });
 }
 
 export function getPanelTypeDefinition(panelTypeId: PanelTypeId) {
@@ -329,36 +370,71 @@ export function getPanelTypeDefinition(panelTypeId: PanelTypeId) {
 }
 
 function getObstacleClearanceMeters(obstacleMarker: ObstacleMarker) {
-  if (typeof obstacleMarker.estimatedHeightM === "number" && Number.isFinite(obstacleMarker.estimatedHeightM)) {
-    return Math.max(DEFAULT_OBSTACLE_CLEARANCE_METERS, obstacleMarker.estimatedHeightM * 0.35);
+  if (
+    typeof obstacleMarker.estimatedHeightM === "number" &&
+    Number.isFinite(obstacleMarker.estimatedHeightM)
+  ) {
+    return Math.max(
+      DEFAULT_OBSTACLE_CLEARANCE_METERS,
+      obstacleMarker.estimatedHeightM * 0.35,
+    );
   }
 
   return DEFAULT_OBSTACLE_CLEARANCE_METERS;
 }
 
-function createObstacleExclusionZone(obstacleMarker: ObstacleMarker): GeoJSON.Feature<GeoJSON.Polygon> {
-  return turfCircle([obstacleMarker.position[1], obstacleMarker.position[0]], getObstacleClearanceMeters(obstacleMarker) / 1000, {
-    units: DISTANCE_UNITS_KM,
-    steps: 24,
-    properties: {
-      obstacleId: obstacleMarker.id,
-      obstacleSource: obstacleMarker.source,
-      obstacleLabel: obstacleMarker.label,
+function createObstacleExclusionZone(
+  obstacleMarker: ObstacleMarker,
+): GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon> {
+  if (obstacleMarker.footprint) {
+    const outline: GeoJSON.Feature<GeoJSON.Polygon> = {
+      type: "Feature",
+      geometry: obstacleMarker.footprint,
+      properties: {
+        obstacleId: obstacleMarker.id,
+        obstacleSource: obstacleMarker.source,
+        obstacleLabel: obstacleMarker.label,
+      },
+    };
+    return (
+      turfBuffer(outline, getObstacleClearanceMeters(obstacleMarker), {
+        units: "meters",
+      }) ?? outline
+    );
+  }
+
+  return turfCircle(
+    [obstacleMarker.position[1], obstacleMarker.position[0]],
+    getObstacleClearanceMeters(obstacleMarker) / 1000,
+    {
+      units: DISTANCE_UNITS_KM,
+      steps: 24,
+      properties: {
+        obstacleId: obstacleMarker.id,
+        obstacleSource: obstacleMarker.source,
+        obstacleLabel: obstacleMarker.label,
+      },
     },
-  }) as GeoJSON.Feature<GeoJSON.Polygon>;
+  ) as GeoJSON.Feature<GeoJSON.Polygon>;
 }
 
 export function buildPanelLayoutContext(
   roofElements: RoofElement[],
   obstacleMarkers: ObstacleMarker[] = [],
-  edgeBufferMeters = 0
+  edgeBufferMeters = 0,
 ): PanelLayoutContext {
   const layoutFeatures = roofElements
     .map(toSupportedLayoutFeature)
     .filter((feature): feature is SupportedLayoutFeature => feature !== null);
 
-  const polygonFeatures = layoutFeatures.filter(isPolygonFeature);
-  let primaryRoof: GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon> | null = null;
+  const polygonFeatures = roofElements
+    .filter((el) => el.type !== "exclusion")
+    .map(toSupportedLayoutFeature)
+    .filter((f): f is SupportedLayoutFeature => !!f)
+    .filter(isPolygonFeature);
+  let primaryRoof: GeoJSON.Feature<
+    GeoJSON.Polygon | GeoJSON.MultiPolygon
+  > | null = null;
   let primaryRoofArea = Number.NEGATIVE_INFINITY;
 
   polygonFeatures.forEach((candidate) => {
@@ -373,8 +449,15 @@ export function buildPanelLayoutContext(
     primaryRoof === null
       ? []
       : layoutFeatures.filter(
-          (feature): feature is GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon | GeoJSON.LineString | GeoJSON.MultiLineString> =>
-            feature !== primaryRoof && booleanIntersects(primaryRoof!, feature)
+          (
+            feature,
+          ): feature is GeoJSON.Feature<
+            | GeoJSON.Polygon
+            | GeoJSON.MultiPolygon
+            | GeoJSON.LineString
+            | GeoJSON.MultiLineString
+          > =>
+            feature !== primaryRoof && booleanIntersects(primaryRoof!, feature),
         );
 
   const obstacleExclusionZones =
@@ -392,10 +475,24 @@ export function buildPanelLayoutContext(
   };
 }
 
+type Bounds = [number, number, number, number];
+const featureBounds = new WeakMap<GeoJSON.Feature, Bounds>();
+
+function boundsOf(feature: GeoJSON.Feature): Bounds {
+  const known = featureBounds.get(feature);
+  if (known) return known;
+  const next = turfBbox(feature) as Bounds;
+  featureBounds.set(feature, next);
+  return next;
+}
+function boundsOverlap(a: Bounds, b: Bounds) {
+  return a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1];
+}
+
 export function validatePanelPlacement(
   panel: GeoJSON.Feature<GeoJSON.Polygon>,
   context: PanelLayoutContext,
-  existingPanels: GeoJSON.Feature<GeoJSON.Polygon>[] = []
+  existingPanels: GeoJSON.Feature<GeoJSON.Polygon>[] = [],
 ): PanelPlacementValidation {
   const failures = new Set<PanelPlacementFailure>();
 
@@ -418,11 +515,24 @@ export function validatePanelPlacement(
     }
   }
 
-  if (context.exclusionZones.some((zone) => !booleanDisjoint(panel, zone))) {
+  const panelBounds = boundsOf(panel);
+  if (
+    context.exclusionZones.some(
+      (zone) =>
+        boundsOverlap(panelBounds, boundsOf(zone)) &&
+        !booleanDisjoint(panel, zone),
+    )
+  ) {
     failures.add("intersects-exclusion");
   }
 
-  if (existingPanels.some((existingPanel) => !booleanDisjoint(panel, existingPanel))) {
+  if (
+    existingPanels.some(
+      (existingPanel) =>
+        boundsOverlap(panelBounds, boundsOf(existingPanel)) &&
+        !booleanDisjoint(panel, existingPanel),
+    )
+  ) {
     failures.add("intersects-panel");
   }
 
@@ -435,9 +545,14 @@ export function validatePanelPlacement(
 export function createPanelFeatureAtCenter(
   center: Coordinates,
   panelTypeId: PanelTypeId,
-  alignmentAngleDegrees = 0
+  alignmentAngleDegrees = 0,
 ): GeoJSON.Feature<GeoJSON.Polygon> {
-  return createPanelFeatureFromLocalCenter({ x: 0, y: 0 }, center, panelTypeId, alignmentAngleDegrees);
+  return createPanelFeatureFromLocalCenter(
+    { x: 0, y: 0 },
+    center,
+    panelTypeId,
+    alignmentAngleDegrees,
+  );
 }
 
 function getNormalizedMaxPanels(maxPanels?: number) {
@@ -458,27 +573,56 @@ function getNormalizedPanelGapMeters(panelGapMeters?: number) {
 
 function getPanelSolarScore(
   panel: GeoJSON.Feature<GeoJSON.Polygon>,
-  solarHeatmap?: SolarHeatmap | null
+  solarHeatmap?: SolarHeatmap | null,
 ) {
   if (!solarHeatmap || solarHeatmap.cells.length === 0) {
     return 0;
   }
 
-  const coveredCells = solarHeatmap.cells.filter((cell) =>
-    booleanContains(panel, point([cell.center.lng, cell.center.lat]))
-  );
-
-  if (coveredCells.length === 0) {
-    return 0;
+  const [west, south, east, north] = boundsOf(panel);
+  const centerX = (west + east) / 2,
+    centerY = (south + north) / 2;
+  const latitudeScale = Math.cos((centerY * Math.PI) / 180);
+  let insideSum = 0,
+    insideCount = 0;
+  const nearest: { score: number; distance: number }[] = [];
+  for (const cell of solarHeatmap.cells) {
+    const x = cell.center.lng,
+      y = cell.center.lat;
+    if (
+      x >= west &&
+      x <= east &&
+      y >= south &&
+      y <= north &&
+      booleanContains(panel, point([x, y]))
+    ) {
+      insideSum += cell.score;
+      insideCount++;
+    }
+    const distance = ((x - centerX) * latitudeScale) ** 2 + (y - centerY) ** 2;
+    if (nearest.length < 3 || distance < nearest[2].distance) {
+      nearest.push({ score: cell.score, distance });
+      nearest.sort((a, b) => a.distance - b.distance);
+      if (nearest.length > 3) nearest.pop();
+    }
   }
-
-  return coveredCells.reduce((sum, cell) => sum + cell.score, 0) / coveredCells.length;
+  if (insideCount) return insideSum / insideCount;
+  // A module may fall between sampled cells. Use the nearest samples instead
+  // of treating those positions as fully shaded.
+  let weighted = 0,
+    totalWeight = 0;
+  for (const { score, distance } of nearest.slice(0, 3)) {
+    const weight = 1 / Math.max(1e-16, distance);
+    weighted += score * weight;
+    totalWeight += weight;
+  }
+  return weighted / totalWeight;
 }
 
 function selectPreferredPanels(
   candidatePanels: GeoJSON.Feature<GeoJSON.Polygon>[],
   maxPanels: number,
-  solarHeatmap?: SolarHeatmap | null
+  solarHeatmap?: SolarHeatmap | null,
 ) {
   const targetCount = Math.min(candidatePanels.length, maxPanels);
   if (targetCount <= 0) {
@@ -495,7 +639,8 @@ function selectPreferredPanels(
       index,
     }))
     .sort((left, right) => {
-      const scoreDelta = right.score - left.score;
+      const scoreDelta =
+        Math.round(right.score * 100) - Math.round(left.score * 100);
       if (Math.abs(scoreDelta) > EPSILON) {
         return scoreDelta;
       }
@@ -518,17 +663,20 @@ function buildGridCandidates(
   alignmentAngleDegrees: number,
   panelGapMeters: number,
   xOffsetFactor: number,
-  yOffsetFactor: number
+  yOffsetFactor: number,
 ) {
-  const [minLng, minLat, maxLng, maxLat] = turfBbox(context.primaryRoof!);
-  const roofBoundsCorners: [number, number][] = [
-    [minLng, minLat],
-    [maxLng, minLat],
-    [maxLng, maxLat],
-    [minLng, maxLat],
-  ];
-  const rotatedRoofBoundsCorners = roofBoundsCorners.map((corner) =>
-    rotatePoint(projectToMeters(corner, referenceCenter), -alignmentAngleDegrees)
+  const roof = (context.usableRoof ?? context.primaryRoof)!.geometry;
+  const rings =
+    roof.type === "Polygon"
+      ? [roof.coordinates[0]]
+      : roof.coordinates.map((polygon) => polygon[0]);
+  const rotatedRoofBoundsCorners = rings.flatMap((ring) =>
+    ring.map((point) =>
+      rotatePoint(
+        projectToMeters(point, referenceCenter),
+        -alignmentAngleDegrees,
+      ),
+    ),
   );
   const rotatedBounds = rotatedRoofBoundsCorners.reduce(
     (bounds, currentPoint) => ({
@@ -542,12 +690,18 @@ function buildGridCandidates(
       maxX: Number.NEGATIVE_INFINITY,
       minY: Number.POSITIVE_INFINITY,
       maxY: Number.NEGATIVE_INFINITY,
-    }
+    },
   );
 
   const { widthM, heightM } = PANEL_TYPES[panelTypeId];
   const panelPitchX = widthM + panelGapMeters;
   const panelPitchY = heightM + panelGapMeters;
+  if (
+    (rotatedBounds.maxX - rotatedBounds.minX) *
+      (rotatedBounds.maxY - rotatedBounds.minY) >
+    20000
+  )
+    throw new Error("Select a smaller roof section to calculate a layout.");
   const startX = rotatedBounds.minX + widthM / 2 + panelPitchX * xOffsetFactor;
   let centerY = rotatedBounds.minY + heightM / 2 + panelPitchY * yOffsetFactor;
   const candidatePanels: GeoJSON.Feature<GeoJSON.Polygon>[] = [];
@@ -559,10 +713,17 @@ function buildGridCandidates(
         { x: centerX, y: centerY },
         referenceCenter,
         panelTypeId,
-        alignmentAngleDegrees
+        alignmentAngleDegrees,
       );
 
-      if (validatePanelPlacement(candidatePanel, context, candidatePanels).isValid) {
+      // Grid pitch guarantees separation. Avoid a quadratic pairwise overlap scan.
+      if (
+        validatePanelPlacement(
+          candidatePanel,
+          context,
+          panelGapMeters === 0 ? candidatePanels : [],
+        ).isValid
+      ) {
         candidatePanels.push(candidatePanel);
       }
 
@@ -580,9 +741,13 @@ function runAutoPackPanels(
   alignmentAngleDegrees = 0,
   maxPanels: number,
   panelGapMeters: number,
-  solarHeatmap?: SolarHeatmap | null
+  solarHeatmap?: SolarHeatmap | null,
+  fixedOrientation = false,
 ): AutoPackPanelsResult {
-  if (!context.primaryRoof) {
+  if (
+    !context.primaryRoof ||
+    (context.edgeBufferMeters > 0 && !context.usableRoof)
+  ) {
     return {
       panels: [],
       attempts: 0,
@@ -593,7 +758,8 @@ function runAutoPackPanels(
   let bestPanels: GeoJSON.Feature<GeoJSON.Polygon>[] = [];
   let bestScore = Number.NEGATIVE_INFINITY;
 
-  ORIENTATION_ANGLE_OFFSETS.forEach((orientationOffset) => {
+  const orientations = fixedOrientation ? [0] : ORIENTATION_ANGLE_OFFSETS;
+  orientations.forEach((orientationOffset) => {
     const orientation = alignmentAngleDegrees + orientationOffset;
 
     GRID_OFFSETS.forEach(([xOffsetFactor, yOffsetFactor]) => {
@@ -604,13 +770,18 @@ function runAutoPackPanels(
         orientation,
         panelGapMeters,
         xOffsetFactor,
-        yOffsetFactor
+        yOffsetFactor,
       );
-      const preferredPanels = selectPreferredPanels(candidatePanels, maxPanels, solarHeatmap);
+      const preferredPanels = selectPreferredPanels(
+        candidatePanels,
+        maxPanels,
+        solarHeatmap,
+      );
 
       if (
         preferredPanels.panels.length > bestPanels.length ||
-        (preferredPanels.panels.length === bestPanels.length && preferredPanels.totalScore > bestScore)
+        (preferredPanels.panels.length === bestPanels.length &&
+          preferredPanels.totalScore > bestScore)
       ) {
         bestPanels = preferredPanels.panels;
         bestScore = preferredPanels.totalScore;
@@ -620,7 +791,7 @@ function runAutoPackPanels(
 
   return {
     panels: bestPanels,
-    attempts: GRID_OFFSETS.length * ORIENTATION_ANGLE_OFFSETS.length,
+    attempts: GRID_OFFSETS.length * orientations.length,
   };
 }
 
@@ -628,7 +799,7 @@ export function autoPackPanels(
   context: PanelLayoutContext,
   panelTypeId: PanelTypeId,
   alignmentAngleDegrees = 0,
-  options: AutoPackPanelsOptions = {}
+  options: AutoPackPanelsOptions = {},
 ): AutoPackPanelsResult {
   return runAutoPackPanels(
     context,
@@ -636,7 +807,8 @@ export function autoPackPanels(
     alignmentAngleDegrees,
     getNormalizedMaxPanels(options.maxPanels),
     getNormalizedPanelGapMeters(options.panelGapMeters),
-    options.solarHeatmap
+    options.solarHeatmap,
+    options.fixedOrientation,
   );
 }
 
@@ -644,7 +816,7 @@ export function autoPackPanelsToCapacity(
   context: PanelLayoutContext,
   panelTypeId: PanelTypeId,
   alignmentAngleDegrees = 0,
-  options: Omit<AutoPackPanelsOptions, "maxPanels"> = {}
+  options: Omit<AutoPackPanelsOptions, "maxPanels"> = {},
 ): AutoPackCapacityResult {
   const result = runAutoPackPanels(
     context,
@@ -652,7 +824,8 @@ export function autoPackPanelsToCapacity(
     alignmentAngleDegrees,
     Number.POSITIVE_INFINITY,
     getNormalizedPanelGapMeters(options.panelGapMeters),
-    options.solarHeatmap
+    options.solarHeatmap,
+    options.fixedOrientation,
   );
 
   return {

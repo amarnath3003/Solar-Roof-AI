@@ -1,174 +1,55 @@
-<div align="center">
-  <img src="./logo.png" alt="Solar Roof AI Logo" width="120" height="120">
-  <h1 align="center">Solar Roof AI Planner</h1>
-  <p align="center">
-    <strong>An interactive solar planning workspace for rooftop mapping, AI-assisted roof detection, panel layout simulation, and financial estimation.</strong>
-  </p>
+# Solar Roof AI
 
-  <p align="center">
-    <a href="https://solar-roof-ai-frontend.vercel.app/">
-      <img src="https://img.shields.io/badge/🚀_Live_Demo-solar--roof--ai--frontend.vercel.app-7946E5?style=for-the-badge" alt="Live Demo">
-    </a>
-  </p>
+Design a rooftop solar array from aerial imagery or a traced outline. Start by searching for a property or open the editable sample. The sample includes bundled imagery and supports manual selection without a detection backend.
 
-  <p align="center">
-    <a href="https://react.dev/"><img src="https://img.shields.io/badge/React-18.2-7946E5?logo=react&logoColor=white" alt="React"></a>
-    <a href="https://vitejs.dev/"><img src="https://img.shields.io/badge/Vite-5.4-7946E5?logo=vite&logoColor=white" alt="Vite"></a>
-    <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5.6-7946E5?logo=typescript&logoColor=white" alt="TypeScript"></a>
-    <a href="https://tailwindcss.com/"><img src="https://img.shields.io/badge/Tailwind_CSS-4.2-7946E5?logo=tailwind-css&logoColor=white" alt="Tailwind CSS"></a>
-    <a href="https://roboflow.com/"><img src="https://img.shields.io/badge/Roboflow-AI_Detection-7946E5?logo=roboflow&logoColor=white" alt="Roboflow"></a>
-    <a href="https://creativecommons.org/licenses/by/4.0/"><img src="https://img.shields.io/badge/License-CC_BY_4.0-7946E5.svg" alt="License: CC BY 4.0"></a>
-  </p>
-</div>
+[Open the live planner](https://solar-roof-ai-frontend.vercel.app/)
 
----
+## Run locally
 
-## 💡 Why This Project Exists
+With Node.js 20 or later:
 
-Solar feasibility tools are often fragmented across GIS software, internal spreadsheets, and engineering workflows. This project demonstrates how a single app can guide users from location discovery to actionable planning output, while keeping AI suggestions reviewable and editable.
+```sh
+npm ci
+npm run dev
+```
 
-This is not just a detection demo. It's a complete product-style workflow that balances:
+Open http://localhost:5173. Search by street address or coordinates. You can also open the sample or resume a saved project from the start screen.
 
-- ✨ **Interactive map UX**
-- 🤖 **Assistive computer vision**
-- 📐 **Geospatial calculations**
-- 💰 **Planning and financial context**
+1. Center the rooftop. Use **Trace roof** or **Box roof** on the map to draw a manual outline. Choose **Select area to scan** in the inspector for AI detection.
+2. Review the outline, interior lines, and obstacle footprints. Apply or reject the result. Edit the outline or mark obstacles with the map tools.
+3. Choose Automatic or Manual placement in **Layout**, adjust your design, then check the estimate and choose an export format.
 
----
+Use the map layers menu to switch views or inspect solar exposure. Undo and redo are available in the header and through the usual keyboard shortcuts.
 
-## 📸 See It In Action
+| Step | What you can do |
+| --- | --- |
+| Roof | Trace one roof section, add exclusions and obstacle pins, edit shapes, or review AI suggestions. |
+| Layout | Choose a module size and orientation, set the roof-edge clearance, and pack the layout automatically or place panels yourself. |
+| Estimate | Adjust electricity use, local yield, rates, and costs. Review annual production and a 20-year cost comparison. |
+| Export | Download a PDF estimate, an SVG blueprint, or a GeoJSON feature collection. |
 
-<p align="center">
-  <strong>Workspace Overview</strong><br>
-  <img src="frontend/src/screenshots/localhost_5173_(pc%201920).png" width="800" alt="Workspace">
-</p>
+Street tiles and address search use OpenStreetMap services. Satellite imagery uses Esri World Imagery. The sample's generated aerial image and coordinates are illustrative. Projects are stored locally and are specific to the browser and site origin.
 
-<p align="center">
-  <strong>Blueprint</strong><br>
-  <img src="frontend/src/screenshots/localhost_5173_(pc%201920)%20(2).png" width="800" alt="Blueprint">
-</p>
+## Roof detection
 
-<p align="center">
-  <strong>PDF Report</strong><br>
-  <img src="frontend/src/screenshots/solar%20ss.png" width="800" alt="PDF Report">
-</p>
+Start the [FastAPI detection service](backend/README.md) on port 8000, or set `VITE_BACKEND_URL` in `frontend/.env.local` to an existing service. Add the deployed frontend origin to the backend's `CORS_ORIGINS` when the frontend and API run on different hosts. The browser sends only the selected image crop and its map bounds after you confirm detection.
 
----
+The service combines supported adjacent segmentation masks, refines the footprint against image edges, and proposes roof lines and obstacle footprints. The OpenCV fallback can also propose interior details. Review these proposals before applying them, particularly when two buildings touch or the imagery is blurry.
 
-## ⚡ Core Features
+## Deploy
 
-### 1️⃣ Property Search & Mapping
-- **Address & Place Search:** Fast rooftop lookup.
-- **Map-first Workspace:** Centered automatically on the selected property.
-- **Satellite Analysis Flow:** Visual roof clarity with high-res imagery.
+The Vercel project builds from the repository root using `vercel.json`. It serves the frontend and the FastAPI detection endpoint on the same origin. The hosted detector uses OpenCV. To use a trained checkpoint in production, deploy the full backend separately and set `VITE_BACKEND_URL` to its public URL before building the frontend.
 
-### 2️⃣ Roof & Obstacle Mapping Tools
-- **Manual Drawing:** Interactive map editing tools.
-- **Separate Layers:** Editable layers for roof polygons and obstacles.
-- **Complex Geometries:** Support for irregular shapes and exclusion zones.
+## Model assumptions
 
-### 3️⃣ AI-Assisted Roof Detection
-- **Direct Integration:** Send snapshots directly to Roboflow hosted workflows for analysis.
-- **Plane & Obstacle Detection:** Identify roof structures directly from imagery.
-- **Review & Apply:** Preview detections before applying to the workspace. Tune confidence and area filters.
+Roof area is plan-view area. The layout represents one roof section and uses a configurable edge setback. The exposure overlay compares estimated sunlight across points on that section. It guides panel placement while the financial model uses the entered annual yield and performance ratio. The cost model uses USD, assumes annual energy offset, and excludes export credits, financing, fixed charges, and maintenance. Confirm imagery, setbacks, structure, and local costs before using estimates for an installation.
 
-### 4️⃣ Geospatial & Solar Analysis
-- **Metrics Computation:** Calculate gross area, blocked area, and net usable area.
-- **Orientation Estimation:** AI-driven orientation candidates.
-- **Solar Exposure Heatmap:** Overlay visual zones showing stronger and weaker exposure areas based on sun position and context.
+## Verify
 
-### 5️⃣ Panel Layout Simulation
-- **Manual & Auto-pack Placement:** Fine-grained manual control or automatic maximization.
-- **Capacity-Aware Selection:** Select panel types with real-time capacity counting.
-- **Validation:** Prevent overlaps and invalid placements using worker-based operations for responsive UI.
+```sh
+npm run typecheck -w frontend
+npm test -w frontend
+npm run build
+```
 
-### 6️⃣ Financial Planning & Export
-- **Financial Dashboard:** Sizing inputs, planning assumptions, and real-time estimation charts.
-- **Export Options:** GeoJSON export of roof/obstacle geometry.
-- **Reporting:** Generate blueprint-style PDF reports for planning handoffs.
-
----
-
-## 🎯 End-to-End User Flow
-
-1. 🔍 **Search** for a property.
-2. 🗺️ **Enter** the map workspace and switch to imagery mode.
-3. 🏗️ **Draw** roof and obstacles manually, or run **auto-detection**.
-4. ✅ **Review** detection results and accept only what looks correct.
-5. 📊 **Calculate** usable roof area and inspect solar heatmap hints.
-6. 📦 **Simulate** panel placement manually or with auto-pack.
-7. 💵 **Review** estimated system capacity and financial outcomes.
-8. 📤 **Export** geometry/report artifacts.
-
----
-
-## 🏗️ Architecture
-
-### Frontend (React 18 + Vite + TypeScript)
-- 🗺️ **Interactive mapping** and draw/edit UX (Leaflet, Turf.js)
-- 🔎 **Address search** integration (OpenStreetMap Nominatim)
-- ⚙️ **Panel layout logic** and worker offloading
-- ☀️ **Solar heatmap** visualization
-- 💰 **Financial dashboard** components (Recharts)
-
-### Hosted Detection (Roboflow Workflow)
-- ☁️ **Serverless workflow** called directly from the browser (`POST https://serverless.roboflow.com/<workspace>/workflows/<workflow_id>`)
-- 🧾 **Structured output parsing** from `svg_output` and `json_output`
-- 📋 **Metadata shaping** into app-compatible roof/obstacle results
-
----
-
-## 🚀 Getting Started
-
-### Prerequisites
-- **Node.js** 20+
-
-### Installation & Execution
-
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/anomalyco/Solar-Roof-AI.git
-   cd Solar-Roof-AI
-   ```
-
-2. **Install dependencies:**
-   ```bash
-   npm install --workspace frontend
-   ```
-
-3. **Set up Environment Variables:**
-   Create a `.env` file in the `frontend` directory with the following variables:
-
-4. **Run the development server:**
-   ```bash
-   npm run frontend:dev
-   ```
-
-   The app will be available at **http://localhost:5173**.
-
----
-
-## ⚠️ Limitations and Assumptions
-- 🖼️ Detection quality heavily depends on imagery quality, zoom level, and roof contrast.
-- 📐 Pitch, aspect, and height values are estimation-grade derived from 2D imagery.
-- 🎯 Results are intended for **planning and pre-sales exploration**, not permit-ready engineering.
-- ✏️ Manual edits remain essential for complex edge cases.
-
----
-
-## 🔮 Roadmap
-- [ ] Stronger model-based detection beyond classical CV heuristics.
-- [ ] More explicit setback and code-rule constraints for panel placement.
-- [ ] Time-series irradiance simulation and seasonal production profiles.
-- [ ] Authentication, saved projects, and collaboration workflows.
-
----
-
-## 🤝 Contributing
-Contributions, issues, and feature requests are welcome! 
-Feel free to check [issues page](#) if you want to contribute.
-
----
-
-## 📄 License
-This project is licensed under the [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/) License.
+Run `python -m pytest` from `backend` after installing the dev requirements.

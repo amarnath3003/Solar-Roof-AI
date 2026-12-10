@@ -1,83 +1,45 @@
-// @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import L from "leaflet";
-import { calculateRoofAreaSummary } from "./roofArea";
+import { polygon } from "@turf/helpers";
+import { measureRoof } from "./roofArea";
+import { buildPanelLayoutContext } from "./panelLayout";
+import { shape } from "./project";
 
-// ~0.0001 deg latitude ≈ 11.1m; build a roughly 11m x 11m square at the equator.
-const SQUARE: [number, number][] = [
-  [0, 0],
-  [0.0001, 0],
-  [0.0001, 0.0001],
-  [0, 0.0001],
-];
-const SQUARE_SIDE_M = 11.1;
-const SQ_M_TO_SQ_FT = 10.7639;
-
-describe("calculateRoofAreaSummary", () => {
-  it("returns null without a feature group", () => {
-    expect(calculateRoofAreaSummary(null)).toBeNull();
+const square = (a: number, b: number) =>
+  polygon([
+    [
+      [a, a],
+      [b, a],
+      [b, b],
+      [a, b],
+      [a, a],
+    ],
+  ]).geometry;
+describe("usable roof area", () => {
+  it("returns null without a primary roof", () =>
+    expect(measureRoof(buildPanelLayoutContext([]), 0)).toBeNull());
+  it("ignores exclusions when selecting a primary roof", () => {
+    const roof = shape(square(0, 0.0001));
+    const exclusion = shape(square(-0.0001, 0.0002), true);
+    const context = buildPanelLayoutContext([roof, exclusion]);
+    expect(context.primaryRoof).toBe(roof.geoJSON);
+    expect(measureRoof(context, 0)?.netSqFt).toBe(0);
   });
-
-  it("returns null when the group has no roof shapes", () => {
-    const group = new L.FeatureGroup();
-    group.addLayer(L.marker([0, 0]));
-
-    expect(calculateRoofAreaSummary(group)).toBeNull();
+  it("subtracts overlapping exclusions only once", () => {
+    const roof = shape(square(0, 0.0001));
+    const exclusion = shape(square(0.000025, 0.000075), true);
+    const only = measureRoof(buildPanelLayoutContext([roof, exclusion]), 0)!;
+    const overlapping = measureRoof(
+      buildPanelLayoutContext([roof, exclusion, { ...exclusion }]),
+      0,
+    )!;
+    expect(overlapping.netSqFt).toBeCloseTo(only.netSqFt);
+    expect(only.netSqFt / only.grossSqFt).toBeCloseTo(0.75, 2);
   });
-
-  it("measures a square polygon roof", () => {
-    const group = new L.FeatureGroup();
-    group.addLayer(L.polygon(SQUARE));
-
-    const summary = calculateRoofAreaSummary(group);
-
-    expect(summary).not.toBeNull();
-    const expectedSqFt = SQUARE_SIDE_M * SQUARE_SIDE_M * SQ_M_TO_SQ_FT;
-    expect(summary!.grossSqFt).toBeGreaterThan(expectedSqFt * 0.9);
-    expect(summary!.grossSqFt).toBeLessThan(expectedSqFt * 1.1);
-    expect(summary!.blockedSqFt).toBe(0);
-    expect(summary!.netSqFt).toBeCloseTo(summary!.grossSqFt, 5);
-    expect(summary!.roofShapeCount).toBe(1);
-  });
-
-  it("measures a circle roof analytically", () => {
-    const radiusM = 5;
-    const group = new L.FeatureGroup();
-    group.addLayer(L.circle([0, 0], { radius: radiusM }));
-
-    const summary = calculateRoofAreaSummary(group);
-
-    expect(summary).not.toBeNull();
-    expect(summary!.grossSqFt).toBeCloseTo(Math.PI * radiusM * radiusM * SQ_M_TO_SQ_FT, 0);
-  });
-
-  it("subtracts obstacle clearance from the usable area", () => {
-    const group = new L.FeatureGroup();
-    group.addLayer(L.polygon(SQUARE));
-    group.addLayer(L.marker([0.00005, 0.00005]));
-
-    const summary = calculateRoofAreaSummary(group);
-
-    expect(summary).not.toBeNull();
-    expect(summary!.obstacleCount).toBe(1);
-    expect(summary!.blockedSqFt).toBeGreaterThan(0);
-    expect(summary!.netSqFt).toBeLessThan(summary!.grossSqFt);
-    expect(summary!.netSqFt + summary!.blockedSqFt).toBeCloseTo(summary!.grossSqFt, 5);
-  });
-
-  it("never reports negative net area when obstacles blanket the roof", () => {
-    const group = new L.FeatureGroup();
-    group.addLayer(L.polygon(SQUARE));
-    for (let x = 0; x <= 10; x += 1) {
-      for (let y = 0; y <= 10; y += 1) {
-        group.addLayer(L.marker([0.00001 * x, 0.00001 * y]));
-      }
-    }
-
-    const summary = calculateRoofAreaSummary(group);
-
-    expect(summary).not.toBeNull();
-    expect(summary!.netSqFt).toBeGreaterThanOrEqual(0);
-    expect(summary!.blockedSqFt).toBeLessThanOrEqual(summary!.grossSqFt);
+  it("accounts for inset setbacks", () => {
+    const roof = shape(square(0, 0.0001));
+    const full = measureRoof(buildPanelLayoutContext([roof]), 0)!;
+    const inset = measureRoof(buildPanelLayoutContext([roof], [], 1), 0)!;
+    expect(inset.grossSqFt).toBeCloseTo(full.netSqFt);
+    expect(inset.netSqFt).toBeLessThan(full.netSqFt);
   });
 });

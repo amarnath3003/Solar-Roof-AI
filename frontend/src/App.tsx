@@ -1,1157 +1,1340 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import "./styles.css";
-
+import { mapPalette } from "@/lib/mapPalette";
+import { MapToolDock } from "./components/MapToolDock";
+import { Brand, Start } from "./components/Start";
+import { RoofBox } from "./components/RoofBox";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowDownToLine,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  ChevronDown,
+  ClipboardList,
+  CloudAlert,
+  FileCode,
+  Focus,
+  Layers,
+  MapPin,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Plus,
+  Redo2,
+  Scan,
+  SquareDashed,
+  Grid2X2,
+  Sun,
+  Undo2,
+} from "lucide-react";
 import "leaflet/dist/leaflet.css";
 import "leaflet-draw/dist/leaflet.draw.css";
-import { DetectionSnipModal, type CropRect } from "@/components/DetectionSnipModal";
-import { MainHeader } from "@/components/Layout";
-import { WorkspaceContent } from "@/components/Workspace";
-import { useAutoRoofDetection } from "@/hooks/useAutoRoofDetection";
-import { useAddressSearch } from "@/hooks/useAddressSearch";
-import { useLeafletDraw } from "@/hooks/useLeafletDraw";
-import { usePanelLayoutWorker } from "@/hooks/usePanelLayoutWorker";
-import { SolarFinancialInputs, useSolarFinancials } from "@/hooks/useSolarFinancials";
-import { captureMapSnapshot } from "@/lib/mapSnapshot";
+import "./styles.css";
+import "./studio.css";
+import { Inspector, type Tab } from "./components/Inspector";
+import { Modal, Projects, ProjectsButton } from "./components/Controls";
+import L from "leaflet";
+import booleanContains from "@turf/boolean-contains";
+import { useAutoRoofDetection } from "./hooks/useAutoRoofDetection";
+import { useLeafletDraw, type Tool } from "./hooks/useLeafletDraw";
+import { usePanelLayoutWorker } from "./hooks/usePanelLayoutWorker";
+import { useSolarFinancials } from "./hooks/useSolarFinancials";
 import {
-  PANEL_TYPES,
   buildPanelLayoutContext,
   getRoofOutlineAlignmentAngleDegrees,
+  PANEL_TYPES,
   validatePanelPlacement,
-} from "@/lib/panelLayout";
-import { exportBlueprintPitchReport } from "@/lib/blueprintExport";
-import { calculateRoofAreaSummary } from "@/lib/roofArea";
-import { calculateSolarHeatmap } from "@/lib/solarHeatmap";
-import { getActiveRoofFootprint } from "@/lib/sunProjection";
-import "@/styles/leaflet-custom.css";
+} from "./lib/panelLayout";
+import { measureRoof } from "./lib/roofArea";
+import { calculateSolarHeatmap } from "./lib/solarHeatmap";
+import { captureMapSnapshot } from "./lib/mapSnapshot";
 import {
-  AutoRoofDetectionResult,
-  ObstacleMarker,
-  PanelLayoutMode,
-  PanelTypeId,
-  PlacedPanel,
-  RoofAreaSummary,
-  RoofElement,
-  ViewMode,
-} from "@/types";
+  loadLibrary,
+  shape,
+  nextShapeId,
+  storageKey,
+  type Library,
+  type Project,
+} from "./lib/project";
+import type { AutoRoofDetectionResult, PlacedPanel, ViewMode } from "./types";
 
-type PlannerSyncState = "estimate" | "paused" | "syncing" | "synced" | "error";
-type DetectionBounds = {
-  west: number;
-  south: number;
-  east: number;
-  north: number;
-};
-
-type PendingDetection = {
-  snapshotBase64: string;
-  width: number;
-  height: number;
-  bounds: DetectionBounds;
-  zoom: number;
-};
-
-const DEFAULT_PLANNER_INPUTS: SolarFinancialInputs = {
-  // EIA residential monthly bill baseline.
-  monthlyBill: 142.26,
-  // Default panel capacity follows the default panel type.
-  panelCapacityWatts: 400,
-  // Rounded current U.S. residential utility-rate baseline.
-  energyCostPerKwh: 0.18,
-  // National default is zero; local rebates can be entered manually.
-  solarIncentiveAmount: 0,
-  // NREL residential PV benchmark baseline.
-  costPerWatt: 2.9,
-};
-
-const PANEL_CAPACITY_BY_TYPE: Record<PanelTypeId, number> = {
-  "standard-residential": 400,
-  "large-commercial": 450,
-};
-
-const LAYOUT_FINISH_DELAY_MS = 160;
-const AREA_RECALC_DELAY_MS = 24;
-const PLANNER_SYNC_DELAY_MS = 40;
-
-function clampValue(value: number, min: number, max: number) {
-  return Math.min(max, Math.max(min, value));
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    window.setTimeout(resolve, ms);
-  });
-}
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timeoutId = window.setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
-
-    promise
-      .then((value) => {
-        window.clearTimeout(timeoutId);
-        resolve(value);
-      })
-      .catch((error) => {
-        window.clearTimeout(timeoutId);
-        reject(error);
-      });
-  });
-}
-
-function createPlacedPanelRecord(
-  feature: GeoJSON.Feature<GeoJSON.Polygon>,
-  panelTypeId: PanelTypeId,
-  source: "manual" | "auto"
-): PlacedPanel {
-  return {
-    id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
-    panelTypeId,
-    source,
-    feature,
-  };
-}
-
-function logDevPerf(label: string, durationMs: number, detail: string) {
-  if (!import.meta.env.DEV) {
-    return;
-  }
-
-  console.info(`[perf] ${label}: ${durationMs.toFixed(1)}ms | ${detail}`);
-}
-
-async function cropSnapshotBase64(snapshotBase64: string, sourceWidth: number, sourceHeight: number, crop: CropRect) {
-  const image = new Image();
-  image.src = `data:image/png;base64,${snapshotBase64}`;
-
-  await new Promise<void>((resolve, reject) => {
-    image.onload = () => resolve();
-    image.onerror = () => reject(new Error("Unable to load captured snapshot for snipping."));
-  });
-
-  const x = Math.max(0, Math.min(crop.x, sourceWidth - 1));
-  const y = Math.max(0, Math.min(crop.y, sourceHeight - 1));
-  const width = Math.max(1, Math.min(crop.width, sourceWidth - x));
-  const height = Math.max(1, Math.min(crop.height, sourceHeight - y));
-
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-
-  const context = canvas.getContext("2d");
-  if (!context) {
-    throw new Error("Unable to initialize snip canvas.");
-  }
-
-  context.drawImage(image, x, y, width, height, 0, 0, width, height);
-  const dataUrl = canvas.toDataURL("image/png");
-  const croppedBase64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : dataUrl;
-
-  return {
-    snapshotBase64: croppedBase64,
-    width,
-    height,
-    sourceRect: {
-      x,
-      y,
-      width,
-      height,
-    },
-  };
-}
-
-function mapBoundsToCrop(bounds: DetectionBounds, sourceWidth: number, sourceHeight: number, crop: CropRect): DetectionBounds {
-  const safeWidth = Math.max(1, sourceWidth);
-  const safeHeight = Math.max(1, sourceHeight);
-
-  const x0 = clampValue(crop.x / safeWidth, 0, 1);
-  const y0 = clampValue(crop.y / safeHeight, 0, 1);
-  const x1 = clampValue((crop.x + crop.width) / safeWidth, 0, 1);
-  const y1 = clampValue((crop.y + crop.height) / safeHeight, 0, 1);
-
-  const minX = Math.min(x0, x1);
-  const maxX = Math.max(x0, x1);
-  const minY = Math.min(y0, y1);
-  const maxY = Math.max(y0, y1);
-
-  const lngSpan = bounds.east - bounds.west;
-  const latSpan = bounds.north - bounds.south;
-
-  return {
-    west: bounds.west + lngSpan * minX,
-    east: bounds.west + lngSpan * maxX,
-    north: bounds.north - latSpan * minY,
-    south: bounds.north - latSpan * maxY,
-  };
-}
-
-function getManualPlacementValidationMessage(failures: string[]) {
-  if (failures.includes("missing-roof")) {
-    return "Draw a primary roof polygon before placing panels.";
-  }
-
-  if (failures.includes("outside-roof")) {
-    return "Panel must stay inside the primary roof outline.";
-  }
-
-  if (failures.includes("intersects-setback")) {
-    return "Panel intersects the roof setback buffer.";
-  }
-
-  if (failures.includes("intersects-exclusion")) {
-    return "Panel overlaps an exclusion zone or obstacle clearance area.";
-  }
-
-  if (failures.includes("intersects-panel")) {
-    return "Panel overlaps an existing panel. Move it slightly and try again.";
-  }
-
-  return "Panel placement is invalid for the current roof constraints.";
-}
-
+const basemaps = [
+  ["satellite", "Satellite"],
+  ["normal", "Street"],
+  ["blueprint", "Blueprint"],
+] as const;
+const workflow = [
+  ["Property", MapPin],
+  ["Roof", Scan],
+  ["Layout", Grid2X2],
+  ["Estimate", ClipboardList],
+] as const;
+const noPanels: PlacedPanel[] = [];
 export default function App() {
-  const [roofElements, setRoofElements] = useState<RoofElement[]>([]);
-  const [obstacleMarkers, setObstacleMarkers] = useState<ObstacleMarker[]>([]);
-  const [showMapTools, setShowMapTools] = useState(false);
-  const [viewMode, setViewMode] = useState<ViewMode>("normal");
-  const [detectionConfidenceThreshold, setDetectionConfidenceThreshold] = useState(0.45);
-  const [detectionPreview, setDetectionPreview] = useState<AutoRoofDetectionResult | null>(null);
-  const [detectionMessage, setDetectionMessage] = useState<string | null>(null);
-  const [roofAreaSummary, setRoofAreaSummary] = useState<RoofAreaSummary | null>(null);
-  const [roofAreaMessage, setRoofAreaMessage] = useState<string | null>(null);
-  const [showAreaPanel, setShowAreaPanel] = useState(false);
-  const [solarOverlayEnabled, setSolarOverlayEnabled] = useState(false);
-  const [panelTypeId, setPanelTypeId] = useState<PanelTypeId>("standard-residential");
-  const [panelLayoutMode, setPanelLayoutMode] = useState<PanelLayoutMode>("auto");
-  const [panelTargetCount, setPanelTargetCount] = useState(25);
-  const [panelTargetManuallySet, setPanelTargetManuallySet] = useState(false);
-  const [layoutFinished, setLayoutFinished] = useState(false);
-  const [placedPanels, setPlacedPanels] = useState<PlacedPanel[]>([]);
-  const [panelLayoutMessage, setPanelLayoutMessage] = useState<string | null>(null);
-  const [isExportingBlueprintReport, setIsExportingBlueprintReport] = useState(false);
-  const [roofMaxPanelCount, setRoofMaxPanelCount] = useState<number | null>(null);
-  const [plannerCapacityError, setPlannerCapacityError] = useState<string | null>(null);
-  const [plannerInputs, setPlannerInputs] = useState<SolarFinancialInputs>(DEFAULT_PLANNER_INPUTS);
-  const [plannerSyncState, setPlannerSyncState] = useState<PlannerSyncState>("estimate");
-  const [plannerSyncMessage, setPlannerSyncMessage] = useState(
-    "Enter an average monthly bill, then draw a primary roof polygon to turn the estimate into a live packed layout."
-  );
-  const [snipModalOpen, setSnipModalOpen] = useState(false);
-  const [pendingDetection, setPendingDetection] = useState<PendingDetection | null>(null);
-  const plannerSyncRunRef = useRef(0);
-  const capacityRunRef = useRef(0);
-  const placedPanelsRef = useRef<PlacedPanel[]>([]);
-
-  const {
-    address,
-    setAddress,
-    coordinates,
-    searchResults,
-    recentSearches,
-    isSearching,
-    searchError,
-    selectAddress,
-    handleSearchSubmit,
-  } = useAddressSearch({
-    onLocationSelected: () => {
-      setViewMode("normal");
-    },
-  });
-
-  const {
-    detectFromSnapshot,
-    isDetecting,
-    error: detectionError,
-    clearError: clearDetectionError,
-  } = useAutoRoofDetection();
-  const { runAutoPackTask, runCapacityTask } = usePanelLayoutWorker();
-
-  const activeRoofFootprint = useMemo(() => getActiveRoofFootprint(roofElements), [roofElements]);
-  const panelLayoutContext = useMemo(
-    () => buildPanelLayoutContext(roofElements, obstacleMarkers),
-    [roofElements, obstacleMarkers]
-  );
-  const estimatedPanelKw = useMemo(
-    () => Number(((placedPanels.length * plannerInputs.panelCapacityWatts) / 1000).toFixed(1)),
-    [placedPanels.length, plannerInputs.panelCapacityWatts]
-  );
-  const solarAnalysis = useMemo(
-    () =>
-      activeRoofFootprint
-        ? calculateSolarHeatmap(activeRoofFootprint, {
-            obstacleMarkers,
-          })
-        : null,
-    [activeRoofFootprint, obstacleMarkers]
-  );
-  const solarHeatmap = solarOverlayEnabled ? solarAnalysis : null;
-  const panelAlignmentAngleDegrees =
-    getRoofOutlineAlignmentAngleDegrees(panelLayoutContext.primaryRoof) ??
-    activeRoofFootprint?.slope?.aspectDegrees ??
-    solarAnalysis?.alignmentAngleDegrees ??
-    180;
-  const hasPrimaryRoof = panelLayoutContext.primaryRoof !== null;
-  const areaReady = (roofAreaSummary?.netSqFt ?? 0) > 0;
-  const solarUnlocked = showMapTools && hasPrimaryRoof && layoutFinished && areaReady;
-  const panelFootprintSqFt = PANEL_TYPES[panelTypeId].widthM * PANEL_TYPES[panelTypeId].heightM * 10.7639;
-  const selectedPanelCount =
-    solarUnlocked
-      ? panelLayoutMode === "manual"
-        ? placedPanels.length
-        : panelTargetCount
-      : null;
-  const plannerFinancials = useSolarFinancials({
-    ...plannerInputs,
-    roofMaxPanelCount,
-    roofNetSqFt: roofAreaSummary?.netSqFt ?? null,
-    roofBlockedSqFt: roofAreaSummary?.blockedSqFt ?? null,
-    selectedPanelCount,
-    panelFootprintSqFt,
-    performanceRatio: 0.82,
-  });
-
+  const [library, setLibrary] = useState(loadLibrary);
+  const [inWorkspace, setInWorkspace] = useState(false);
+  const [showProjects, setShowProjects] = useState(false);
+  const [saved, setSaved] = useState(true);
   useEffect(() => {
-    placedPanelsRef.current = placedPanels;
-  }, [placedPanels]);
-
-  useEffect(() => {
-    capacityRunRef.current += 1;
-    const runId = capacityRunRef.current;
-
-    if (!showMapTools || !layoutFinished || !panelLayoutContext.primaryRoof) {
-      setRoofMaxPanelCount(null);
-      setPlannerCapacityError(null);
-      return;
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(library));
+      setSaved(true);
+    } catch {
+      setSaved(false);
     }
-
-    setPlannerCapacityError(null);
-
-    runCapacityTask({
-      context: panelLayoutContext,
-      panelTypeId,
-      alignmentAngleDegrees: panelAlignmentAngleDegrees,
-    })
-      .then(({ payload, durationMs }) => {
-        if (capacityRunRef.current !== runId) {
-          return;
-        }
-
-        setRoofMaxPanelCount(payload.panelCount);
-        logDevPerf("capacity-pack", durationMs, `maxPanels=${payload.panelCount}`);
-      })
-      .catch((error) => {
-        if (capacityRunRef.current !== runId) {
-          return;
-        }
-
-        if (import.meta.env.DEV) {
-          console.error("Roof-aware planner capacity calculation failed.", error);
-        }
-
-        setRoofMaxPanelCount(null);
-        setPlannerCapacityError(error instanceof Error ? error.message : "Planner capacity calculation failed.");
-      });
-  }, [layoutFinished, panelAlignmentAngleDegrees, panelLayoutContext, panelTypeId, runCapacityTask, showMapTools]);
-
-  const handlePlaceManualPanel = useCallback(
-    (feature: GeoJSON.Feature<GeoJSON.Polygon>) => {
-      const existingPanels = placedPanelsRef.current;
-      const validation = validatePanelPlacement(
-        feature,
-        panelLayoutContext,
-        existingPanels.map((panel) => panel.feature)
-      );
-
-      if (!validation.isValid) {
-        setPanelLayoutMessage(getManualPlacementValidationMessage(validation.failures));
-        return;
-      }
-
-      const nextPanels = [...existingPanels, createPlacedPanelRecord(feature, panelTypeId, "manual")];
-      placedPanelsRef.current = nextPanels;
-      setPlacedPanels(nextPanels);
-      setPanelLayoutMessage("Manual panel stamped into the current usable roof area.");
-    },
-    [panelLayoutContext, panelTypeId]
-  );
-
-  const handlePlannerInputChange = useCallback(
-    (field: keyof SolarFinancialInputs, value: number, min: number, max: number) => {
-      setPlannerInputs((current) => ({
-        ...current,
-        [field]: clampValue(value, min, max),
-      }));
-      setPanelTargetManuallySet(false);
-    },
-    []
-  );
-
-  const handlePanelTargetCountChange = useCallback((next: number) => {
-    setPanelTargetManuallySet(true);
-    setPanelTargetCount(Math.max(1, Math.floor(next)));
-  }, []);
-
-  const handlePanelTypeChange = useCallback((next: PanelTypeId) => {
-    setPanelTypeId(next);
-    setPlannerInputs((current) => ({
-      ...current,
-      panelCapacityWatts: PANEL_CAPACITY_BY_TYPE[next],
+  }, [library]);
+  const project = library.projects.find((item) => item.id === library.active)!;
+  function openProject(next: Project) {
+    setShowProjects(false);
+    setInWorkspace(true);
+    setLibrary((cur) => ({
+      active: next.id,
+      projects: cur.projects.some((p) => p.id === next.id)
+        ? cur.projects
+        : [next, ...cur.projects],
     }));
-  }, []);
-
-  const resetPlannerInputs = useCallback(() => {
-    setPlannerInputs((current) => ({
-      ...DEFAULT_PLANNER_INPUTS,
-      panelCapacityWatts: PANEL_CAPACITY_BY_TYPE[panelTypeId],
+  }
+  function removeProject() {
+    setInWorkspace(false);
+    setLibrary((cur) => ({
+      active: "sample",
+      projects: cur.projects.filter((p) => p.id !== cur.active),
     }));
-    setPanelTargetManuallySet(false);
-  }, [panelTypeId]);
-
-  const {
-    mapContainerRef,
-    mapRef,
-    featureGroupRef,
-    showDetectionPreview,
-    clearDetectionPreview,
-    acceptDetectionPreview,
-    isDrawToolActive,
-  } = useLeafletDraw(
-    coordinates,
-    viewMode,
-    showMapTools,
-    setRoofElements,
-    setObstacleMarkers,
-    solarHeatmap,
-    {
-      context: panelLayoutContext,
-      mode: panelLayoutMode,
-      isPlacementEnabled: solarUnlocked,
-      selectedPanelTypeId: panelTypeId,
-      alignmentAngleDegrees: panelAlignmentAngleDegrees,
-      placedPanels,
-      onPlacePanel: handlePlaceManualPanel,
-    }
-  );
-
-  const solarUnlockMessage = useMemo(() => {
-    if (!hasPrimaryRoof) {
-      return "Draw a primary roof polygon to start solar potential analysis.";
-    }
-
-    if (isDrawToolActive) {
-      return "Finish drawing or editing roof geometry to continue.";
-    }
-
-    if (!layoutFinished) {
-      return "Locking roof layout...";
-    }
-
-    if (!areaReady) {
-      return "Calculating roof square footage before unlocking solar potential...";
-    }
-
-    return "Solar potential unlocked and synced with roof constraints.";
-  }, [areaReady, hasPrimaryRoof, isDrawToolActive, layoutFinished]);
-
-  useEffect(() => {
-    if (!showMapTools || !hasPrimaryRoof || isDrawToolActive) {
-      setLayoutFinished(false);
-      return;
-    }
-
-    const finishHandle = window.setTimeout(() => {
-      setLayoutFinished(true);
-    }, LAYOUT_FINISH_DELAY_MS);
-
-    return () => {
-      window.clearTimeout(finishHandle);
-    };
-  }, [hasPrimaryRoof, isDrawToolActive, obstacleMarkers, roofElements, showMapTools]);
-
-  useEffect(() => {
-    if (!showMapTools || !layoutFinished || !hasPrimaryRoof || isDrawToolActive) {
-      return;
-    }
-
-    const areaHandle = window.setTimeout(() => {
-      const summary = calculateRoofAreaSummary(featureGroupRef.current);
-
-      if (!summary) {
-        setRoofAreaSummary(null);
-        setRoofAreaMessage("Draw at least one roof polygon, rectangle, or circle before solar potential unlocks.");
-        return;
-      }
-
-      setRoofAreaSummary(summary);
-
-      if (summary.netSqFt <= 0) {
-        setRoofAreaMessage("Usable roof area is zero after obstacle clearance. Adjust the layout to unlock solar potential.");
-        return;
-      }
-
-      setRoofAreaMessage(`Area auto-calculated: ${Math.round(summary.netSqFt)} sq ft net usable.`);
-    }, AREA_RECALC_DELAY_MS);
-
-    return () => {
-      window.clearTimeout(areaHandle);
-    };
-  }, [featureGroupRef, hasPrimaryRoof, isDrawToolActive, layoutFinished, obstacleMarkers, roofElements, showMapTools]);
-
-  useEffect(() => {
-    featureGroupRef.current?.clearLayers();
-    setDetectionPreview(null);
-    setDetectionMessage(null);
-    setRoofAreaSummary(null);
-    setRoofAreaMessage(null);
-    setShowAreaPanel(false);
-    setLayoutFinished(false);
-    setPlacedPanels([]);
-    setPanelTargetCount(25);
-    setPanelTargetManuallySet(false);
-    setPanelLayoutMessage(null);
-    setRoofMaxPanelCount(null);
-    setPlannerCapacityError(null);
-    setPlannerSyncState("estimate");
-    setPlannerSyncMessage("Enter an average monthly bill, then draw a primary roof polygon to turn the estimate into a live packed layout.");
-    setPendingDetection(null);
-    setSnipModalOpen(false);
-    clearDetectionPreview();
-    clearDetectionError();
-  }, [coordinates, clearDetectionError, clearDetectionPreview, featureGroupRef]);
-
-  useEffect(() => {
-    setRoofAreaSummary(null);
-    setRoofAreaMessage(null);
-    setShowAreaPanel(false);
-  }, [roofElements, obstacleMarkers]);
-
-  useEffect(() => {
-    if (!solarUnlocked) {
-      setPanelTargetManuallySet(false);
-      return;
-    }
-
-    if (!panelTargetManuallySet) {
-      setPanelTargetCount(Math.max(1, plannerFinancials.recommendedPanelCount));
-    }
-  }, [panelTargetManuallySet, plannerFinancials.recommendedPanelCount, solarUnlocked]);
-
-  useEffect(() => {
-    if (!solarUnlocked) {
-      return;
-    }
-
-    const roofMax = plannerFinancials.roofMaxPanelCount;
-    if (roofMax === null) {
-      return;
-    }
-
-    if (roofMax <= 0) {
-      setPanelTargetCount(0);
-      return;
-    }
-
-    setPanelTargetCount((current) => Math.min(Math.max(current, 1), roofMax));
-  }, [plannerFinancials.roofMaxPanelCount, solarUnlocked]);
-
-  useEffect(() => {
-    if (placedPanels.length === 0) {
-      return;
-    }
-
-    if (!panelLayoutContext.primaryRoof) {
-      setPlacedPanels([]);
-      setPanelLayoutMessage("Primary roof was removed. Panel layout was cleared.");
-      return;
-    }
-
-    const retainedPanels: PlacedPanel[] = [];
-    placedPanels.forEach((panel) => {
-      const existingFeatures = retainedPanels.map((item) => item.feature);
-      if (validatePanelPlacement(panel.feature, panelLayoutContext, existingFeatures).isValid) {
-        retainedPanels.push(panel);
-      }
-    });
-
-    if (retainedPanels.length === placedPanels.length) {
-      return;
-    }
-
-    const removedCount = placedPanels.length - retainedPanels.length;
-    setPlacedPanels(retainedPanels);
-    setPanelLayoutMessage(
-      removedCount === 1
-        ? "1 panel was removed because roof or obstacle edits made it invalid."
-        : `${removedCount} panels were removed because roof or obstacle edits changed valid placement.`
-    );
-  }, [panelLayoutContext, placedPanels]);
-
-  const toggleWorkspace = () => {
-    setShowMapTools((previous) => {
-      const next = !previous;
-      if (next) setViewMode("satellite");
-      if (!next) {
-        setDetectionPreview(null);
-        clearDetectionPreview();
-      }
-      return next;
-    });
-  };
-
-  const clearAllData = () => {
-    featureGroupRef.current?.clearLayers();
-    clearDetectionPreview();
-    clearDetectionError();
-    setDetectionPreview(null);
-    setDetectionMessage(null);
-    setRoofAreaSummary(null);
-    setRoofAreaMessage(null);
-    setShowAreaPanel(false);
-    setLayoutFinished(false);
-    setRoofElements([]);
-    setObstacleMarkers([]);
-    setPlacedPanels([]);
-    setPanelTargetCount(25);
-    setPanelTargetManuallySet(false);
-    setPanelLayoutMessage(null);
-    setRoofMaxPanelCount(null);
-    setPlannerCapacityError(null);
-    setPlannerSyncState("estimate");
-    setPlannerSyncMessage("Enter an average monthly bill, then draw a primary roof polygon to turn the estimate into a live packed layout.");
-    setPendingDetection(null);
-    setSnipModalOpen(false);
-  };
-
-  const exportBlueprintReport = useCallback(async () => {
-    if (!mapContainerRef.current) {
-      setPanelLayoutMessage("Open the workspace map before exporting a blueprint report.");
-      return;
-    }
-
-    const activeMap = mapRef.current;
-    const previousViewMode = viewMode;
-    const previousCenter = activeMap?.getCenter() ?? null;
-    const previousZoom = activeMap?.getZoom() ?? null;
-    setIsExportingBlueprintReport(true);
-
-    try {
-      setPanelLayoutMessage("Preparing Blueprint export package...");
-
-      let satelliteImage: { dataUrl: string; width: number; height: number } | null = null;
-
-      setViewMode("satellite");
-      await delay(220);
-
-      if (activeMap) {
-        if (previousCenter && previousZoom !== null) {
-          activeMap.setView(previousCenter, previousZoom, { animate: false });
-        }
-
-        await delay(180);
-        activeMap.invalidateSize();
-        await delay(140);
-
-        try {
-          const satelliteSnapshot = await captureMapSnapshot(mapContainerRef.current, activeMap);
-          satelliteImage = {
-            dataUrl: `data:image/png;base64,${satelliteSnapshot.snapshotBase64}`,
-            width: satelliteSnapshot.width,
-            height: satelliteSnapshot.height,
-          };
-        } catch {
-          try {
-            await delay(220);
-            activeMap.invalidateSize();
-            const retrySnapshot = await captureMapSnapshot(mapContainerRef.current, activeMap);
-            satelliteImage = {
-              dataUrl: `data:image/png;base64,${retrySnapshot.snapshotBase64}`,
-              width: retrySnapshot.width,
-              height: retrySnapshot.height,
-            };
-          } catch {
-            satelliteImage = null;
-          }
-        }
-      }
-
-      await delay(120);
-
-      const { pdfFileName, svgFileName } = await withTimeout(
-        exportBlueprintPitchReport({
-          address,
-          coordinates,
-          mapContainer: mapContainerRef.current,
-          roofElements,
-          obstacleMarkers,
-          placedPanels,
-          panelLayoutContext,
-          panelLayoutMode,
-          panelTypeId,
-          roofAreaSummary,
-          plannerInputs,
-          plannerFinancials,
-          plannerSyncMessage,
-          panelLayoutMessage,
-          solarHeatmap,
-          satelliteImage,
-          downloadJson: false,
-        }),
-        20_000,
-        "Export took too long. Try again after zoom settles, or switch to Blueprint View first."
-      );
-
-      setPanelLayoutMessage(
-        svgFileName
-          ? `Export complete: ${pdfFileName} and ${svgFileName} downloaded.`
-          : `Export complete: ${pdfFileName} downloaded.`
-      );
-    } catch (error) {
-      if (import.meta.env.DEV) {
-        console.error("Blueprint export failed.", error);
-      }
-
-      setPanelLayoutMessage(
-        error instanceof Error ? error.message : "Blueprint export failed unexpectedly. Try again."
-      );
-    } finally {
-      if (activeMap && previousCenter && previousZoom !== null) {
-        activeMap.setView(previousCenter, previousZoom, { animate: false });
-      }
-
-      setViewMode(previousViewMode);
-
-      setIsExportingBlueprintReport(false);
-    }
-  }, [
-    address,
-    coordinates,
-    mapContainerRef,
-    mapRef,
-    obstacleMarkers,
-    panelLayoutContext,
-    panelLayoutMessage,
-    panelLayoutMode,
-    panelTypeId,
-    plannerFinancials,
-    plannerInputs,
-    plannerSyncMessage,
-    placedPanels,
-    roofAreaSummary,
-    roofElements,
-    solarHeatmap,
-    viewMode,
-  ]);
-
-  const autoPackPanelLayout = useCallback(async () => {
-    setPanelLayoutMode("auto");
-
-    if (!solarUnlocked) {
-      setPanelLayoutMessage(solarUnlockMessage);
-      return;
-    }
-
-    if (!panelLayoutContext.primaryRoof) {
-      setPanelLayoutMessage("Draw one primary roof polygon first, then add any inner lines or shapes as exclusion zones.");
-      return;
-    }
-
-    if (panelLayoutContext.edgeBufferMeters > 0 && !panelLayoutContext.usableRoof) {
-      setPlacedPanels([]);
-      setPanelLayoutMessage("The current edge buffer removes all usable roof area. Reduce the setback before packing.");
-      return;
-    }
-
-    try {
-      const { payload, durationMs } = await runAutoPackTask({
-        context: panelLayoutContext,
-        panelTypeId,
-        alignmentAngleDegrees: panelAlignmentAngleDegrees,
-        maxPanels: panelTargetCount,
-        solarHeatmap: solarAnalysis,
-      });
-      const { panels } = payload;
-
-      setPlacedPanels(panels.map((feature) => createPlacedPanelRecord(feature, panelTypeId, "auto")));
-      logDevPerf("manual-auto-pack", durationMs, `panels=${panels.length} target=${panelTargetCount}`);
-
-      if (panels.length === 0) {
-        setPanelLayoutMessage("No valid panel placements were found inside the roof after exclusions and edge checks.");
-        return;
-      }
-
-      setPanelLayoutMessage(
-        solarAnalysis
-          ? `Auto-packed ${panels.length} panel(s), prioritizing greener solar zones and staying within your ${panelTargetCount}-panel target.`
-          : `Auto-packed ${panels.length} panel(s) while avoiding ${panelLayoutContext.exclusionZones.length} exclusion zone(s) and staying within your ${panelTargetCount}-panel target.`
-      );
-    } catch (error) {
-      if (import.meta.env.DEV) {
-        console.error("Manual auto-pack failed.", error);
-      }
-
-      setPlacedPanels([]);
-      setPanelLayoutMessage("Auto-pack failed unexpectedly. Adjust geometry and try again.");
-    }
-  }, [panelAlignmentAngleDegrees, panelLayoutContext, panelTargetCount, panelTypeId, runAutoPackTask, solarAnalysis, solarUnlockMessage, solarUnlocked]);
-
-  const clearAllPanels = useCallback(() => {
-    setPlacedPanels([]);
-    setPanelLayoutMessage("Panel layout cleared.");
-  }, []);
-
-  const applyBestMaximumPanels = useCallback(() => {
-    if (!solarUnlocked) {
-      setPanelLayoutMessage(solarUnlockMessage);
-      return;
-    }
-
-    const roofMax = plannerFinancials.roofMaxPanelCount;
-    if (roofMax === null || roofMax <= 0) {
-      setPanelLayoutMessage("Roof capacity is still calculating. Try again once the roof max appears.");
-      return;
-    }
-
-    const bestCount = Math.min(Math.max(1, plannerFinancials.recommendedPanelCount), roofMax);
-    setPanelTargetManuallySet(true);
-    setPanelTargetCount(bestCount);
-  }, [plannerFinancials.recommendedPanelCount, plannerFinancials.roofMaxPanelCount, solarUnlockMessage, solarUnlocked]);
-
-  useEffect(() => {
-    plannerSyncRunRef.current += 1;
-    const runId = plannerSyncRunRef.current;
-
-    if (!showMapTools) {
-      return;
-    }
-
-    if (plannerCapacityError) {
-      setPlannerSyncState("error");
-      setPlannerSyncMessage("Planner capacity check failed. The numeric model is still available while layout sync pauses.");
-      return;
-    }
-
-    if (!solarUnlocked) {
-      setPlannerSyncState("estimate");
-      setPlannerSyncMessage(solarUnlockMessage);
-      return;
-    }
-
-    if (panelLayoutMode !== "auto") {
-      setPlannerSyncState("paused");
-      setPlannerSyncMessage("Planner sync is paused while manual layout mode is active.");
-      return;
-    }
-
-    if (isDrawToolActive) {
-      setPlannerSyncState("paused");
-      setPlannerSyncMessage("Paused while drawing or editing roof geometry.");
-      return;
-    }
-
-    setPlannerSyncState("syncing");
-    setPlannerSyncMessage("Repacking panels from the current bill target and roof constraints...");
-
-    const syncHandle = window.setTimeout(() => {
-      runAutoPackTask({
-        context: panelLayoutContext,
-        panelTypeId,
-        alignmentAngleDegrees: panelAlignmentAngleDegrees,
-        maxPanels: plannerFinancials.activePanelCount,
-        solarHeatmap: solarAnalysis,
-      })
-        .then(({ payload, durationMs }) => {
-          if (plannerSyncRunRef.current !== runId) {
-            return;
-          }
-
-          const { panels } = payload;
-          setPlacedPanels(panels.map((feature) => createPlacedPanelRecord(feature, panelTypeId, "auto")));
-          logDevPerf("planner-sync-pack", durationMs, `panels=${panels.length} target=${plannerFinancials.activePanelCount}`);
-
-          if (panels.length === 0) {
-            const emptyMessage = "Current geometry cannot fit the selected panel footprint. Draw more usable roof or switch the footprint.";
-            setPlannerSyncState("synced");
-            setPlannerSyncMessage(emptyMessage);
-            setPanelLayoutMessage(emptyMessage);
-            return;
-          }
-
-          const syncMessage = plannerFinancials.roofLimited
-            ? `Roof maxes at ${plannerFinancials.roofMaxPanelCount} panel(s), leaving about ${Math.round(
-                plannerFinancials.monthlyShortfallKwh
-              )} kWh/month on-grid. Layout synced from solar potential analysis.`
-            : `Packing ${panels.length} panel(s) for about ${Math.round(
-                plannerFinancials.energyCoveredDisplayPercent
-              )}% bill coverage. Layout synced from solar potential analysis.`;
-
-          setPlannerSyncState("synced");
-          setPlannerSyncMessage(syncMessage);
-          setPanelLayoutMessage(syncMessage);
-        })
-        .catch((error) => {
-          if (plannerSyncRunRef.current !== runId) {
-            return;
-          }
-
-          if (import.meta.env.DEV) {
-            console.error("Solar potential sync failed.", error);
-          }
-
-          setPlannerSyncState("error");
-          setPlannerSyncMessage("Planner sync hit an unexpected issue. Numeric estimates remain available while map sync pauses.");
-        });
-    }, PLANNER_SYNC_DELAY_MS);
-
-    return () => {
-      window.clearTimeout(syncHandle);
-    };
-  }, [
-    showMapTools,
-    solarUnlocked,
-    solarUnlockMessage,
-    plannerCapacityError,
-    panelLayoutContext,
-    plannerFinancials.activePanelCount,
-    plannerFinancials.roofLimited,
-    plannerFinancials.roofMaxPanelCount,
-    plannerFinancials.monthlyShortfallKwh,
-    plannerFinancials.energyCoveredDisplayPercent,
-    panelLayoutMode,
-    isDrawToolActive,
-    panelTypeId,
-    panelAlignmentAngleDegrees,
-    solarAnalysis,
-    runAutoPackTask,
-  ]);
-
-  const runAutoDetection = useCallback(async () => {
-    if (!coordinates || !mapRef.current || !mapContainerRef.current) {
-      setDetectionMessage("Select a house location and open workspace before running auto detection.");
-      return;
-    }
-
-    try {
-      const activeMap = mapRef.current;
-      setViewMode("satellite");
-      setDetectionMessage(null);
-
-      // Give the satellite layer a moment to become visible before snapshot capture.
-      await delay(200);
-      activeMap.invalidateSize();
-      await delay(150);
-
-      const snapshot = await captureMapSnapshot(mapContainerRef.current, activeMap);
-      const bounds = activeMap.getBounds();
-
-      setPendingDetection({
-        snapshotBase64: snapshot.snapshotBase64,
-        width: snapshot.width,
-        height: snapshot.height,
-        bounds: {
-          west: bounds.getWest(),
-          south: bounds.getSouth(),
-          east: bounds.getEast(),
-          north: bounds.getNorth(),
-        },
-        zoom: activeMap.getZoom(),
-      });
-      setSnipModalOpen(true);
-      setDetectionMessage("Snip the house borders, then click Detect Snip.");
-    } catch (error) {
-      clearDetectionPreview();
-      setDetectionPreview(null);
-      const fallbackMessage =
-        "Auto detection failed. This can happen when tile snapshots are blocked by imagery CORS rules. Continue with manual mapping for this location.";
-      setDetectionMessage(error instanceof Error ? error.message : fallbackMessage);
-    }
-  }, [coordinates, mapContainerRef, mapRef, clearDetectionPreview]);
-
-  const runDetectionWithSnapshot = useCallback(async (snapshot: PendingDetection) => {
-    const detectionCenter = {
-      lat: (snapshot.bounds.north + snapshot.bounds.south) / 2,
-      lng: (snapshot.bounds.east + snapshot.bounds.west) / 2,
-    };
-
-    const detection = await detectFromSnapshot({
-      center: detectionCenter,
-      bounds: snapshot.bounds,
-      snapshotBase64: snapshot.snapshotBase64,
-      width: snapshot.width,
-      height: snapshot.height,
-      zoom: snapshot.zoom,
-      roofConfidenceThreshold: detectionConfidenceThreshold,
-      obstacleConfidenceThreshold: Math.max(0.2, detectionConfidenceThreshold - 0.05),
-    });
-
-    setDetectionPreview(detection);
-    showDetectionPreview(detection);
-
-    if (detection.roofPlanes.length === 0) {
-      setDetectionMessage("No high-confidence roof edges found. Snip tighter around one roof and rerun detection.");
-    } else if (detection.metadata.warnings.length > 0) {
-      setDetectionMessage(detection.metadata.warnings[0]);
-    } else {
-      setDetectionMessage(`Detected ${detection.roofPlanes.length} roof plane(s). Review and accept preview.`);
-    }
-  }, [detectFromSnapshot, detectionConfidenceThreshold, showDetectionPreview]);
-
-  const confirmSnipDetection = useCallback(async (cropRect: CropRect) => {
-    if (!pendingDetection || !coordinates) {
-      setSnipModalOpen(false);
-      return;
-    }
-
-    setSnipModalOpen(false);
-    setDetectionMessage("Running detection on snipped image...");
-
-    try {
-      const cropped = await cropSnapshotBase64(
-        pendingDetection.snapshotBase64,
-        pendingDetection.width,
-        pendingDetection.height,
-        cropRect
-      );
-      const croppedBounds = mapBoundsToCrop(
-        pendingDetection.bounds,
-        pendingDetection.width,
-        pendingDetection.height,
-        cropped.sourceRect
-      );
-
-      await runDetectionWithSnapshot({
-        ...pendingDetection,
-        snapshotBase64: cropped.snapshotBase64,
-        width: cropped.width,
-        height: cropped.height,
-        bounds: croppedBounds,
-      });
-    } catch (error) {
-      setDetectionMessage(error instanceof Error ? error.message : "Snip detection failed.");
-    } finally {
-      setPendingDetection(null);
-    }
-  }, [coordinates, pendingDetection, runDetectionWithSnapshot]);
-
-  const cancelSnipDetection = useCallback(() => {
-    setSnipModalOpen(false);
-    setPendingDetection(null);
-    setDetectionMessage("Detection cancelled. Press Auto Detect to capture and snip again.");
-  }, []);
-
-  const acceptAutoDetection = useCallback(() => {
-    if (!detectionPreview) return;
-    acceptDetectionPreview(detectionPreview);
-    setDetectionMessage(
-      `Accepted ${detectionPreview.roofPlanes.length} roof plane(s) and ${detectionPreview.obstacles.length} obstacle(s).`
-    );
-    setDetectionPreview(null);
-  }, [acceptDetectionPreview, detectionPreview]);
-
-  const rejectAutoDetection = useCallback(() => {
-    clearDetectionPreview();
-    setDetectionPreview(null);
-    setDetectionMessage(null);
-  }, [clearDetectionPreview]);
-
-  const calculateSqFt = useCallback(() => {
-    const summary = calculateRoofAreaSummary(featureGroupRef.current);
-
-    if (!summary) {
-      setRoofAreaSummary(null);
-      setRoofAreaMessage("Draw at least one roof polygon, rectangle, or circle before calculating solar surface area.");
-      setShowAreaPanel(false);
-      return;
-    }
-
-    setRoofAreaSummary(summary);
-    setRoofAreaMessage(
-      summary.ignoredRoofShapes > 0
-        ? `Area updated. Ignored ${summary.ignoredRoofShapes} unsupported roof outline(s).`
-        : `Area updated across ${summary.roofShapeCount} roof outline(s).`
-    );
-    setShowAreaPanel(true);
-  }, [featureGroupRef]);
-
-  return (
-    <div className="relative flex h-screen flex-col overflow-hidden bg-[#050505] font-sans text-zinc-100 selection:bg-white/20 selection:text-white">
-      {/* Background Ambience */}
-      <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_0%,rgba(255,255,255,0.05)_0%,transparent_50%)] pointer-events-none z-0" />
-      <div className="absolute inset-0 bg-[linear-gradient(to_right,#8080800a_1px,transparent_1px),linear-gradient(to_bottom,#8080800a_1px,transparent_1px)] bg-[size:32px_32px] pointer-events-none z-0 mix-blend-overlay" />
-
-      <MainHeader
-        address={address}
-        isSearching={isSearching}
-        searchError={searchError}
-        searchResults={searchResults}
-        recentSearches={recentSearches}
-        coordinates={coordinates}
-        showMapTools={showMapTools}
-        viewMode={viewMode}
-        solarOverlayEnabled={solarOverlayEnabled}
-        onAddressChange={setAddress}
-        onSearchSubmit={handleSearchSubmit}
-        onSelectAddress={selectAddress}
-        onToggleWorkspace={toggleWorkspace}
-        onSetViewMode={setViewMode}
-        onToggleSolarOverlay={() => setSolarOverlayEnabled((previous) => !previous)}
-      />
-
-      <DetectionSnipModal
-        isOpen={snipModalOpen && pendingDetection !== null}
-        imageDataUrl={pendingDetection ? `data:image/png;base64,${pendingDetection.snapshotBase64}` : ""}
-        sourceWidth={pendingDetection?.width ?? 0}
-        sourceHeight={pendingDetection?.height ?? 0}
-        onCancel={cancelSnipDetection}
-        onConfirm={confirmSnipDetection}
-      />
-
-      <main className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden px-4 pb-4 pt-4 sm:px-5 lg:px-8 lg:pb-8 lg:pt-6 xl:px-10">
-        <WorkspaceContent
-          coordinates={coordinates}
-          viewMode={viewMode}
-          showMapTools={showMapTools}
-          roofElements={roofElements}
-          obstacleMarkers={obstacleMarkers}
-          mapContainerRef={mapContainerRef}
-          onClearAll={clearAllData}
-          onExportBlueprintReport={exportBlueprintReport}
-          onAutoDetect={runAutoDetection}
-          onCalculateSqFt={calculateSqFt}
-          onAcceptDetection={acceptAutoDetection}
-          onRejectDetection={rejectAutoDetection}
-          isAutoDetecting={isDetecting}
-          detectionPreview={detectionPreview}
-          detectionMessage={detectionMessage ?? detectionError}
-          roofAreaSummary={roofAreaSummary}
-          roofAreaMessage={roofAreaMessage}
-          detectionConfidenceThreshold={detectionConfidenceThreshold}
-          onDetectionConfidenceThresholdChange={setDetectionConfidenceThreshold}
-          solarOverlayEnabled={solarOverlayEnabled}
-          solarHeatmap={solarHeatmap}
-          panelTypeId={panelTypeId}
-          onPanelTypeChange={handlePanelTypeChange}
-          panelLayoutMode={panelLayoutMode}
-          onPanelLayoutModeChange={setPanelLayoutMode}
-          panelTargetCount={panelTargetCount}
-          onPanelTargetCountChange={handlePanelTargetCountChange}
-          onApplyBestMaximumPanels={applyBestMaximumPanels}
-          onClearPanels={clearAllPanels}
-          placedPanelCount={placedPanels.length}
-          estimatedPanelKw={estimatedPanelKw}
-          panelLayoutMessage={panelLayoutMessage}
-          isExportingBlueprintReport={isExportingBlueprintReport}
-          exclusionZoneCount={panelLayoutContext.exclusionZones.length}
-          hasPrimaryRoof={hasPrimaryRoof}
-          solarUnlocked={solarUnlocked}
-          solarUnlockMessage={solarUnlockMessage}
-          plannerInputs={plannerInputs}
-          plannerFinancials={plannerFinancials}
-          plannerSyncState={plannerSyncState}
-          plannerSyncMessage={plannerSyncMessage}
-          onPlannerInputChange={handlePlannerInputChange}
-          onResetPlannerInputs={resetPlannerInputs}
-          showAreaPanel={showAreaPanel}
+  }
+  if (!inWorkspace) {
+    const sample = library.projects.find((item) => item.demo)!;
+    const resume = project.demo
+      ? library.projects.find((item) => !item.demo)
+      : project;
+    return (
+      <>
+        <Start
+          open={openProject}
+          sample={() => openProject(sample)}
+          resume={resume}
+          projects={() => setShowProjects(true)}
         />
+        {showProjects && (
+          <Projects
+            library={library}
+            close={() => setShowProjects(false)}
+            select={openProject}
+            create={() => {
+              setShowProjects(false);
+              requestAnimationFrame(() =>
+                document
+                  .querySelector<HTMLInputElement>(".search-form input")
+                  ?.focus(),
+              );
+            }}
+          />
+        )}
+      </>
+    );
+  }
+  return (
+    <Studio
+      key={project.id}
+      library={library}
+      saved={saved}
+      project={project}
+      update={(next) =>
+        setLibrary((cur) => ({
+          ...cur,
+          projects: cur.projects.map((p) => (p.id === next.id ? next : p)),
+        }))
+      }
+      open={openProject}
+      remove={removeProject}
+      home={() => setInWorkspace(false)}
+    />
+  );
+}
+
+function Studio({
+  library,
+  saved,
+  project: p,
+  update,
+  open,
+  remove,
+  home,
+}: {
+  library: Library;
+  saved: boolean;
+  project: Project;
+  update: (p: Project) => void;
+  open: (p: Project) => void;
+  remove: () => void;
+  home: () => void;
+}) {
+  const [requestedTab, setTab] = useState<Tab>("Roof"),
+    [view, setView] = useState<ViewMode>("satellite"),
+    [heat, setHeat] = useState(false);
+  const [modal, setModal] = useState<
+    "location" | "projects" | "export" | "summary" | null
+  >(null);
+  const [notice, notify] = useState(""),
+    [exporting, setExporting] = useState(false);
+  const [undo, setUndo] = useState<Project[]>([]),
+    [redo, setRedo] = useState<Project[]>([]);
+  const [selection, selectBox] = useState<L.LatLngBounds | null>(null);
+  const [traceDraft, setTraceDraft] = useState<GeoJSON.Polygon>();
+  const [selectionMode, setSelectionMode] = useState<"box" | "detect">("box");
+  const [showPanels, setShowPanels] = useState(true);
+  const [capturing, setCapturing] = useState(false);
+  const [issue, setIssue] = useState("");
+  const [expanded, setExpanded] = useState(false);
+  const [layers, setLayers] = useState(false);
+  const layerMenu = useRef<HTMLDivElement>(null);
+  const run = useRef(0);
+  const sliding = useRef(false);
+  const sliderChanged = useRef(false);
+  useEffect(() => {
+    const outside = (event: PointerEvent) => {
+      if (!layerMenu.current?.contains(event.target as Node)) setLayers(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setLayers(false);
+        setExpanded(false);
+      }
+    };
+    const release = () => {
+      sliding.current = false;
+      sliderChanged.current = false;
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    window.addEventListener("pointerup", release);
+    window.addEventListener("pointercancel", release);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+      window.removeEventListener("pointerup", release);
+      window.removeEventListener("pointercancel", release);
+    };
+  }, []);
+  const [detection, setDetection] = useState<AutoRoofDetectionResult | null>(
+      null,
+    ),
+    [candidate, setCandidate] = useState(0);
+  const [includeLines, setIncludeLines] = useState(true);
+  const [includeObstacles, setIncludeObstacles] = useState(true);
+  const [threshold, setThreshold] = useState(0.4);
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => notify(""), 6500);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
+  const context = useMemo(
+    () => buildPanelLayoutContext(p.roofs, p.obstacles, p.setback),
+    [p.roofs, p.obstacles, p.setback],
+  );
+  const area = useMemo(
+    () => measureRoof(context, p.obstacles.length),
+    [context, p.obstacles.length],
+  );
+  const tab = p.roofs.length ? requestedTab : "Roof";
+  const roof = p.roofs.find((r) => r.geoJSON === context.primaryRoof);
+  const solar = useMemo(
+    () =>
+      roof
+        ? calculateSolarHeatmap(roof, { obstacleMarkers: p.obstacles })
+        : null,
+    [roof, p.obstacles],
+  );
+  const angle =
+    (getRoofOutlineAlignmentAngleDegrees(context.primaryRoof) ?? 0) +
+    (p.landscape ? 0 : 90);
+  const task = useMemo(
+    () => ({ context, model: p.model, angle, heat: solar }),
+    [context, p.model, angle, solar],
+  );
+  const layout = usePanelLayoutWorker(task);
+  const busy = Boolean(roof && !layout.panels && !layout.error && !p.manual);
+  const demand = useSolarFinancials({
+    ...p.inputs,
+    panelCapacityWatts: PANEL_TYPES[p.model].kw * 1000,
+    shadeLossFraction: 0,
+    roofMaxPanelCount: layout.panels?.length,
+  });
+  const target = p.target ?? demand.recommendedPanelCount;
+  const panels = useMemo(() => {
+    if (!context.primaryRoof) return noPanels;
+    if (p.manual)
+      return p.manual.filter(
+        (panel) => validatePanelPlacement(panel.feature, context).isValid,
+      );
+    return (
+      layout.panels?.slice(0, target).map(
+        (feature, i): PlacedPanel => ({
+          id: "auto-" + i,
+          feature,
+          panelTypeId: p.model,
+          source: "auto",
+        }),
+      ) ?? noPanels
+    );
+  }, [context, p.manual, layout.panels, p.model, target]);
+  const financials = useSolarFinancials({
+    ...p.inputs,
+    panelCapacityWatts: PANEL_TYPES[p.model].kw * 1000,
+    shadeLossFraction: 0,
+    selectedPanelCount: panels.length,
+  });
+  function change(patch: Partial<Project>) {
+    const next = { ...p, ...patch };
+    if (
+      p.manual &&
+      (patch.manual === null || (patch.model && patch.model !== p.model))
+    ) {
+      next.savedManual = { ...p.savedManual, [p.model]: p.manual };
+    }
+    if (patch.model && p.manual)
+      next.manual = next.savedManual?.[patch.model] ?? [];
+    if (patch.roofs && (!patch.roofs.length || patch.savedManual))
+      next.savedManual = {};
+    if (patch.roofs || patch.obstacles) setExpanded(false);
+    if (
+      Object.keys(patch).every((key) =>
+        Object.is(p[key as keyof Project], next[key as keyof Project]),
+      )
+    )
+      return;
+    if (!sliding.current || !sliderChanged.current)
+      setUndo((cur) => [...cur.slice(-39), p]);
+    if (sliding.current) sliderChanged.current = true;
+    setRedo([]);
+    update(next);
+  }
+  const picked = detection?.roofPlanes[candidate];
+  const selectedObstacles = useMemo(
+    () =>
+      picked
+        ? (detection?.obstacles ?? []).filter((obstacle) =>
+            booleanContains(picked.geometry, obstacle.geometry),
+          )
+        : [],
+    [picked, detection],
+  );
+  const previewLines = includeLines ? picked?.roofLines : undefined;
+  const previewObstacles = includeObstacles ? selectedObstacles : undefined;
+  const map = useLeafletDraw({
+    project: p,
+    change,
+    context,
+    angle,
+    panels,
+    heat: heat ? solar : null,
+    view,
+    preview: traceDraft ?? picked?.geometry,
+    previewLines,
+    previewObstacles,
+    onTrace: (geometry) => {
+      setTraceDraft(geometry);
+      setExpanded(false);
+      focusInspector();
+    },
+    showPanels,
+    showSetback: tab !== "Roof",
+    selection,
+    notify,
+  });
+  const { detectFromSnapshot, isDetecting } = useAutoRoofDetection();
+  function focusInspector() {
+    requestAnimationFrame(() =>
+      document
+        .querySelector<HTMLElement>(".inspector h1")
+        ?.focus({ preventScroll: true }),
+    );
+  }
+  const go = (next: Tab) => {
+    map.setTool("pan");
+    setTab(next);
+    setExpanded(false);
+    if (next === "Panels") setShowPanels(true);
+    requestAnimationFrame(() =>
+      document
+        .querySelector<HTMLElement>(".inspector h1")
+        ?.focus({ preventScroll: true }),
+    );
+  };
+  const draw = (tool: Tool) => {
+    notify("");
+    if (tool === "edit" && !roof) return;
+    if (tool === "pan") setExpanded(false);
+    map.setTool(map.tool === tool ? "pan" : tool);
+    if (tool === "place" || tool === "erase") setShowPanels(true);
+    if (tool === "trace") {
+      clearSelection();
+      setTab("Roof");
+      setHeat(false);
+    }
+    if (tool === "box") {
+      clearSelection();
+      setView("satellite");
+      setHeat(false);
+      setTab("Roof");
+    }
+    if (
+      tool !== "pan" &&
+      tool !== "box" &&
+      matchMedia("(max-width:700px)").matches
+    )
+      setExpanded(true);
+    if (["polygon", "rectangle", "edit", "delete", "marker"].includes(tool))
+      setTab("Roof");
+  };
+  function choose(bounds: L.LatLngBounds) {
+    selectBox(bounds);
+    requestAnimationFrame(() =>
+      document
+        .querySelector<HTMLElement>(".inspector h1")
+        ?.focus({ preventScroll: true }),
+    );
+    map.setTool("pan");
+    setIssue("");
+    setDetection(null);
+    setExpanded(false);
+    requestAnimationFrame(() => {
+      const active = map.map.current;
+      if (active && !active.getBounds().contains(bounds))
+        active.fitBounds(bounds, { padding: [35, 70], animate: false });
+    });
+  }
+  const close = () => {
+    if (!exporting) setModal(null);
+  };
+  function restore(direction: "undo" | "redo") {
+    const stack = direction === "undo" ? undo : redo;
+    const prior = stack[stack.length - 1];
+    if (!prior) return;
+    map.setTool("pan");
+    clearSelection();
+    if (direction === "undo") {
+      setUndo(stack.slice(0, -1));
+      setRedo((cur) => [...cur, p]);
+    } else {
+      setRedo(stack.slice(0, -1));
+      setUndo((cur) => [...cur, p]);
+    }
+    update(prior);
+  }
+  function clearSelection() {
+    run.current++;
+    selectBox(null);
+    setDetection(null);
+    setTraceDraft(undefined);
+    setIncludeLines(true);
+    setIncludeObstacles(true);
+    setIssue("");
+    setCapturing(false);
+  }
+  useEffect(() => {
+    const shortcut = (e: KeyboardEvent) => {
+      if (
+        modal ||
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement
+      )
+        return;
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        ["z", "y"].includes(e.key.toLowerCase())
+      ) {
+        e.preventDefault();
+        if (map.vertices > (map.tool === "trace" ? 0 : 1)) {
+          map.undoVertex();
+          return;
+        }
+        if (!locked)
+          restore(e.shiftKey || e.key.toLowerCase() === "y" ? "redo" : "undo");
+      }
+    };
+    document.addEventListener("keydown", shortcut);
+    return () => document.removeEventListener("keydown", shortcut);
+  });
+  function applyRoofGeometry(geometry: GeoJSON.Polygon | GeoJSON.MultiPolygon) {
+    change({
+      roofs: [shape(geometry)],
+      obstacles: [],
+      manual: null,
+      savedManual: {},
+      target: null,
+    });
+    clearSelection();
+    go("Panels");
+    notify("Roof applied.");
+  }
+  function applyBox() {
+    if (selection)
+      applyRoofGeometry(L.rectangle(selection).toGeoJSON(10).geometry);
+  }
+  function startRoofBox(mode: "box" | "detect") {
+    setSelectionMode(mode);
+    draw("box");
+  }
+  async function detect() {
+    const active = map.map.current,
+      element = map.container.current;
+    if (!selection || !active || !element) return;
+    const id = ++run.current;
+    setIssue("");
+    setCapturing(true);
+    try {
+      if (view !== "satellite")
+        throw Error("Switch to Satellite to detect the roof.");
+      const before = active.getBounds().toBBoxString();
+      if (!active.getBounds().contains(selection))
+        throw Error("Zoom out until the entire box is visible.");
+      const nw = active.latLngToContainerPoint(selection.getNorthWest());
+      const se = active.latLngToContainerPoint(selection.getSouthEast());
+      const image = await captureMapSnapshot(element, active, {
+        x: nw.x,
+        y: nw.y,
+        width: se.x - nw.x,
+        height: se.y - nw.y,
+      });
+      if (!live.current || id !== run.current) return;
+      if (before !== active.getBounds().toBBoxString())
+        throw Error("The map moved. Try detection again.");
+      const { x, y, width, height } = image.region;
+      const upper = active.containerPointToLatLng([x, y]);
+      const lower = active.containerPointToLatLng([x + width, y + height]);
+      const result = await detectFromSnapshot({
+        ...image,
+        bounds: {
+          west: upper.lng,
+          east: lower.lng,
+          north: upper.lat,
+          south: lower.lat,
+        },
+        center: active.containerPointToLatLng([x + width / 2, y + height / 2]),
+        projection: "web-mercator",
+        zoom: Math.min(23, active.getZoom()),
+        roofConfidenceThreshold: threshold,
+        minRoofAreaPx: Math.max(
+          90,
+          Math.round(image.width * image.height * 0.003),
+        ),
+        minObstacleAreaPx: Math.max(
+          8,
+          Math.min(28, Math.round(image.width * image.height * 0.0001)),
+        ),
+      });
+      if (!live.current || id !== run.current) return;
+      if (!result.roofPlanes.length)
+        throw Error(
+          "No outline found. Try a tighter box or lower the confidence threshold.",
+        );
+      setCandidate(0);
+      setDetection(result);
+      setTab("Roof");
+      setExpanded(false);
+      document.querySelector(".inspector-content")?.scrollTo(0, 0);
+    } catch (e) {
+      if (live.current && id === run.current)
+        setIssue(
+          e instanceof Error
+            ? e.message
+            : "Detection failed. You can still use the box or trace the roof.",
+        );
+    } finally {
+      if (live.current && id === run.current) setCapturing(false);
+    }
+  }
+  function applyDetection() {
+    const plane = picked;
+    if (!plane) return;
+    const element = {
+      ...shape(plane.geometry),
+      source: "auto-detected" as const,
+      confidence: plane.confidence,
+      slope: {
+        pitchDegrees: plane.estimatedPitchDegrees,
+        aspectDegrees: plane.aspectDegrees,
+      },
+    };
+    const obstacles = (previewObstacles ?? []).map((o) => ({
+      id: nextShapeId(),
+      layerId: nextShapeId(),
+      type: "obstacle" as const,
+      position: [o.geometry.coordinates[1], o.geometry.coordinates[0]] as [
+        number,
+        number,
+      ],
+      label: o.obstacleType,
+      source: "auto-detected" as const,
+      confidence: o.confidence,
+      estimatedHeightM: o.estimatedHeightM,
+      footprint: o.footprint,
+    }));
+    change({
+      roofs: [
+        element,
+        ...(previewLines ?? []).map((line) => ({
+          ...shape(line.geometry, true),
+          type: "roof-line",
+          source: "auto-detected" as const,
+          style: { color: mapPalette.interior },
+        })),
+      ],
+      obstacles,
+      manual: null,
+      savedManual: {},
+      target: null,
+    });
+    clearSelection();
+    go("Panels");
+    notify("Detected roof added. Check the outline and obstacle positions.");
+  }
+  async function exportDesign(kind: "pdf" | "geojson" | "svg") {
+    const element = map.container.current;
+    if (!element) return;
+    setIssue("");
+    setExporting(true);
+    try {
+      const {
+        buildFeatureCollection,
+        downloadBlob,
+        exportBlueprintPitchReport,
+      } = await import("./lib/blueprintExport");
+      if (kind === "geojson") {
+        const data = buildFeatureCollection(
+          p.roofs,
+          p.obstacles,
+          panels,
+          context,
+        );
+        downloadBlob(
+          new Blob([JSON.stringify(data, null, 2)], {
+            type: "application/geo+json",
+          }),
+          p.name.replace(/[^a-z0-9]+/gi, "-").toLowerCase() + ".geojson",
+        );
+      } else {
+        let satelliteImage = null;
+        if (kind === "pdf" && view === "satellite") {
+          const image = await captureMapSnapshot(
+            element,
+            map.map.current ?? undefined,
+          ).catch(() => null);
+          if (image)
+            satelliteImage = {
+              dataUrl: "data:image/png;base64," + image.snapshotBase64,
+              width: image.width,
+              height: image.height,
+            };
+        }
+        await exportBlueprintPitchReport({
+          svgOnly: kind === "svg",
+          address: p.demo ? p.name + " (illustrative demo)" : p.address,
+          coordinates: p.demo ? null : p.center,
+          roofElements: p.roofs,
+          obstacleMarkers: p.obstacles,
+          placedPanels: panels,
+          panelLayoutContext: context,
+          panelLayoutMode: p.manual ? "manual" : "auto",
+          panelTypeId: p.model,
+          roofAreaSummary: area,
+          plannerInputs: {
+            ...p.inputs,
+            panelCapacityWatts: PANEL_TYPES[p.model].kw * 1000,
+          },
+          plannerFinancials: financials,
+          plannerSyncMessage: "Planning estimate",
+          panelLayoutMessage: null,
+          solarHeatmap: solar,
+          satelliteImage,
+        });
+      }
+      setModal(null);
+      notify("Design exported.");
+    } catch (e) {
+      setIssue(e instanceof Error ? e.message : "Export failed. Try again.");
+    } finally {
+      setExporting(false);
+    }
+  }
+  const exportPlan = () => {
+    setIssue("");
+    setModal("export");
+  };
+  const detectionControls = (
+    <div className="selection">
+      {traceDraft ? (
+        <>
+          <p className="intro">
+            Check the traced edges against the roof, then apply the outline to
+            start placing panels.
+          </p>
+          <button
+            className="primary wide"
+            onClick={() => applyRoofGeometry(traceDraft)}
+          >
+            Apply traced roof <ArrowRight />
+          </button>
+          {area && (
+            <small>
+              This replaces the current outline and layout. Undo restores them.
+            </small>
+          )}
+          <div className="selection-back">
+            <button className="text-action" onClick={() => draw("trace")}>
+              Trace again
+            </button>
+            <button className="text-action" onClick={clearSelection}>
+              Cancel
+            </button>
+          </div>
+        </>
+      ) : map.tool === "box" ? (
+        <>
+          <div className="tool-guidance">
+            <SquareDashed />
+            <span>
+              <strong>
+                {selectionMode === "detect"
+                  ? "Box a roof to scan"
+                  : "Draw a box around the roof"}
+              </strong>
+              <small>
+                {selectionMode === "detect"
+                  ? "Leave a little space around the roof. Drag a box or tap two opposite corners."
+                  : "Drag across the roof or tap two opposite corners."}
+              </small>
+            </span>
+          </div>
+          <button className="outline wide" onClick={() => map.setTool("pan")}>
+            Cancel drawing
+          </button>
+        </>
+      ) : selection ? (
+        <>
+          <p className="intro">
+            {detection
+              ? "Check that the highlighted outline matches the roof."
+              : "Use the box as a rectangular roof, or ask AI to identify the edges inside it."}
+          </p>
+          {detection && picked && (
+            <div className="scan-results">
+              {detection.roofPlanes.length > 1 && (
+                <label className="field">
+                  <span>Outline to apply</span>
+                  <select
+                    value={candidate}
+                    onChange={(e) => setCandidate(+e.target.value)}
+                  >
+                    {detection.roofPlanes.map((item, i) => (
+                      <option key={item.id} value={i}>
+                        {i === 0 ? "Recommended" : `Alternative ${i}`} ·{" "}
+                        {Math.round(item.areaSqM)} m²
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <div className="scan-feature">
+                <span className="scan-symbol roof-symbol" />
+                <span>Roof footprint</span>
+                <strong>{picked.areaSqM.toFixed(1)} m²</strong>
+              </div>
+              <label className="scan-feature">
+                <span className="scan-symbol line-symbol" />
+                <span>
+                  Interior lines <small>{picked.roofLines.length}</small>
+                </span>
+                <input
+                  type="checkbox"
+                  aria-label="Include detected interior lines"
+                  checked={includeLines && picked.roofLines.length > 0}
+                  disabled={!picked.roofLines.length}
+                  onChange={(e) => setIncludeLines(e.target.checked)}
+                />
+              </label>
+              <label className="scan-feature">
+                <span className="scan-symbol obstacle-symbol" />
+                <span>
+                  Possible obstacles <small>{selectedObstacles.length}</small>
+                </span>
+                <input
+                  type="checkbox"
+                  aria-label="Include detected obstacles"
+                  checked={includeObstacles && selectedObstacles.length > 0}
+                  disabled={!selectedObstacles.length}
+                  onChange={(e) => setIncludeObstacles(e.target.checked)}
+                />
+              </label>
+              <p>
+                Check the highlighted features. Included lines and obstacles
+                keep panels from crossing them.
+              </p>
+            </div>
+          )}
+          {issue && (
+            <div className="inline-status">
+              <p role="alert">{issue}</p>
+              <label className="field">
+                Detection threshold · {Math.round(threshold * 100)}%
+              </label>
+              <input
+                aria-label="Detection threshold"
+                type="range"
+                min=".2"
+                max=".9"
+                step=".05"
+                value={threshold}
+                onChange={(e) => setThreshold(+e.target.value)}
+              />
+            </div>
+          )}
+          {!detection && (
+            <>
+              {selectionMode === "box" && (
+                <button className="primary wide" onClick={applyBox}>
+                  Apply rectangle <ArrowRight />
+                </button>
+              )}
+              <button
+                className={
+                  (selectionMode === "detect" ? "primary" : "outline") + " wide"
+                }
+                disabled={capturing || isDetecting}
+                onClick={() => void detect()}
+              >
+                <Scan />
+                {capturing || isDetecting
+                  ? "Detecting outline…"
+                  : "Detect outline with AI"}
+              </button>
+              {selectionMode === "detect" && (
+                <button className="outline wide" onClick={applyBox}>
+                  Use rectangle instead
+                </button>
+              )}
+              <small>
+                Detection sends the selected image and coordinates to the
+                configured detection service.
+              </small>
+            </>
+          )}
+          {area && (
+            <small>
+              Applying another outline replaces the current roof and layout.
+              Undo restores them.
+            </small>
+          )}
+          {!detection && (
+            <div className="selection-back">
+              <button className="text-action" onClick={() => draw("box")}>
+                Redraw box
+              </button>
+              <button className="text-action" onClick={clearSelection}>
+                Cancel
+              </button>
+            </div>
+          )}
+        </>
+      ) : map.tool === "pan" ? (
+        <section className="scan-action">
+          <div className="scan-visual" aria-hidden="true">
+            <div className="scan-grid" />
+            <div className="scan-target">
+              <span className="scan-outline" />
+              <span className="scan-ridge" />
+              <span className="scan-obstacle" />
+            </div>
+          </div>
+          <div className="scan-body">
+            <h2>
+              <Scan /> AI roof detection
+            </h2>
+            <p>
+              Box one building to find its outline, interior lines, and visible
+              obstacles.
+            </p>
+            <button
+              className={(area ? "outline" : "primary") + " wide"}
+              onClick={() => startRoofBox("detect")}
+            >
+              Select area to scan <ArrowRight />
+            </button>
+          </div>
+        </section>
+      ) : (
+        <div className="tool-guidance">
+          <SquareDashed />
+          <span>
+            <strong>
+              {map.tool === "trace"
+                ? "Trace the roof corners"
+                : "Editing the roof"}
+            </strong>
+            <small>Use the controls on the map to finish or cancel.</small>
+          </span>
+        </div>
+      )}
+    </div>
+  );
+  const views = p.demo
+    ? basemaps.filter(([mode]) => mode !== "normal")
+    : basemaps;
+  const drawing = [
+    "box",
+    "trace",
+    "polygon",
+    "rectangle",
+    "circle",
+    "polyline",
+    "marker",
+    "edit",
+    "delete",
+  ].includes(map.tool);
+  const locked = drawing || !!selection || !!traceDraft;
+  const stage = tab === "Roof" ? 1 : tab === "Panels" ? 2 : 3;
+  const tracing =
+    map.tool === "trace" || map.tool === "polygon" || map.tool === "polyline";
+  return (
+    <div
+      className={
+        "studio" +
+        (tab === "Financials" ? " estimate-stage" : "") +
+        (expanded ? " expanded" : "") +
+        (selection || traceDraft || map.tool === "box" ? " choosing" : "")
+      }
+      onPointerDownCapture={(e) => {
+        if (e.target instanceof HTMLInputElement && e.target.type === "range") {
+          sliding.current = true;
+          sliderChanged.current = false;
+        }
+      }}
+    >
+      <header className="topbar">
+        <button
+          className="brand-link"
+          aria-label="Back to property search"
+          disabled={locked}
+          onClick={home}
+        >
+          <Brand />
+        </button>
+        <nav className="workflow" aria-label="Planning steps">
+          {workflow.map(([label, Icon], index) => (
+            <button
+              key={label}
+              aria-current={index === stage ? "step" : undefined}
+              disabled={locked || (index > 1 && !roof)}
+              onClick={() =>
+                index === 0
+                  ? home()
+                  : go(
+                      index === 1
+                        ? "Roof"
+                        : index === 2
+                          ? "Panels"
+                          : "Financials",
+                    )
+              }
+            >
+              <Icon />
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+        <ProjectsButton
+          onClick={() => setModal("projects")}
+          disabled={locked}
+        />
+      </header>
+      <main className="workspace">
+        <div className="project-bar">
+          <div className="project-identity">
+            <span className="project-emblem" aria-hidden="true">
+              <MapPin />
+            </span>
+            <div className="project-name">
+              <strong title={p.name}>{p.name}</strong>
+              <span
+                className={"saved" + (saved ? "" : " problem")}
+                role="status"
+              >
+                {saved ? <Check /> : <CloudAlert />}
+                {saved ? "Saved on this device" : "Unable to save"}
+              </span>
+            </div>
+          </div>
+          <div className="history" role="group" aria-label="Edit history">
+            <button
+              title="Undo (Ctrl or ⌘ Z)"
+              aria-label="Undo"
+              disabled={!undo.length || locked}
+              onClick={() => restore("undo")}
+            >
+              <Undo2 />
+            </button>
+            <button
+              title="Redo (Ctrl or ⌘ Shift Z)"
+              aria-label="Redo"
+              disabled={!redo.length || locked}
+              onClick={() => restore("redo")}
+            >
+              <Redo2 />
+            </button>
+          </div>
+        </div>
+        <div className="work-grid">
+          <section
+            aria-label="Roof map"
+            className={"map-shell " + (view === "blueprint" ? "blueprint" : "")}
+          >
+            <div ref={map.container} className="map-viewport" />
+            {map.tool === "box" && map.map.current && (
+              <RoofBox map={map.map.current} onSelect={choose} />
+            )}
+            <div className="map-address glass" title={p.address}>
+              <MapPin />
+              <span>{p.demo ? "Sample imagery" : p.address}</span>
+            </div>
+            <div className="layer-menu" ref={layerMenu}>
+              <button
+                className="glass"
+                aria-expanded={layers}
+                aria-label="Map layers"
+                onClick={() => setLayers((v) => !v)}
+              >
+                <Layers />
+                <span>{views.find(([id]) => id === view)?.[1]}</span>
+                <ChevronDown />
+              </button>
+              {layers && (
+                <div className="layer-options glass">
+                  {views.map(([id, label]) => (
+                    <button
+                      key={id}
+                      aria-pressed={id === view}
+                      onClick={() => {
+                        setView(id);
+                        setLayers(false);
+                      }}
+                    >
+                      {label}
+                      {id === view && <Check />}
+                    </button>
+                  ))}
+                  <hr />
+                  <button
+                    disabled={!solar}
+                    aria-pressed={heat}
+                    onClick={() => {
+                      setHeat((v) => !v);
+                      setLayers(false);
+                    }}
+                  >
+                    <Sun />
+                    Solar exposure{heat && <Check />}
+                  </button>
+                </div>
+              )}
+            </div>
+            {!locked && map.tool === "pan" && tab !== "Financials" && (
+              <MapToolDock
+                layout={tab === "Panels"}
+                manual={!!p.manual}
+                hasRoof={!!roof}
+                draw={(tool) =>
+                  tool === "box" ? startRoofBox("box") : draw(tool)
+                }
+              />
+            )}
+            {!!roof && !locked && (
+              <div className="map-overlays glass" aria-label="Map overlays">
+                <button
+                  aria-pressed={showPanels}
+                  disabled={map.tool === "erase" || map.tool === "place"}
+                  onClick={() => setShowPanels((v) => !v)}
+                >
+                  <Grid2X2 /> Panels
+                </button>
+                <button
+                  aria-pressed={heat}
+                  disabled={!solar}
+                  onClick={() => setHeat((v) => !v)}
+                >
+                  <Sun /> Exposure
+                </button>
+              </div>
+            )}
+            <button
+              className="expand-map glass"
+              aria-label={expanded ? "Show design controls" : "Expand map"}
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded ? <Minimize2 /> : <Maximize2 />}
+            </button>
+            <div className="floating-tools map-nav glass">
+              <button
+                aria-label="Fit to site"
+                title="Fit to site"
+                onClick={map.center}
+              >
+                <Focus />
+              </button>
+              <hr />
+              <button
+                aria-label="Zoom in"
+                title="Zoom in"
+                onClick={() => map.map.current?.zoomIn()}
+              >
+                <Plus />
+              </button>
+              <button
+                aria-label="Zoom out"
+                title="Zoom out"
+                onClick={() => map.map.current?.zoomOut()}
+              >
+                <Minus />
+              </button>
+            </div>
+            {heat && solar && (
+              <div className="exposure-legend">
+                {solar.isUniform ? (
+                  <span>Similar exposure across the roof</span>
+                ) : (
+                  <>
+                    <strong>Relative exposure</strong>
+                    <div className="exposure-scale" />
+                    <div className="row">
+                      <span>Lower</span>
+                      <span>Higher</span>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+            {(drawing || map.tool === "place" || map.tool === "erase") && (
+              <div
+                className={
+                  "map-task glass" + (map.tool === "box" ? " box-task" : "")
+                }
+              >
+                <span>
+                  {map.tool === "box"
+                    ? "Drag a box or tap two opposite corners"
+                    : map.tool === "edit"
+                      ? "Drag a shape handle"
+                      : map.tool === "delete"
+                        ? "Select shapes. Removing the roof clears its exclusions."
+                        : map.tool === "place"
+                          ? "Select a spot for the panel"
+                          : map.tool === "erase"
+                            ? "Select a panel to remove"
+                            : map.tool === "marker"
+                              ? "Select a spot for the obstacle"
+                              : tracing
+                                ? map.vertices + " points · Select corners"
+                                : "Drag to draw a shape"}
+                </span>
+                {map.tool === "box" && (
+                  <button
+                    className="outline center-box"
+                    onClick={() => {
+                      const active = map.map.current!;
+                      const size = active.getSize();
+                      choose(
+                        L.latLngBounds(
+                          active.containerPointToLatLng([
+                            size.x * 0.22,
+                            size.y * 0.3,
+                          ]),
+                          active.containerPointToLatLng([
+                            size.x * 0.78,
+                            size.y * 0.7,
+                          ]),
+                        ),
+                      );
+                    }}
+                  >
+                    Select center
+                  </button>
+                )}
+                {tracing && (
+                  <button
+                    aria-label="Undo last point"
+                    disabled={map.vertices < (map.tool === "trace" ? 1 : 2)}
+                    onClick={map.undoVertex}
+                  >
+                    <Undo2 />
+                  </button>
+                )}
+                {["edit", "delete", "trace", "polygon", "polyline"].includes(
+                  map.tool,
+                ) && (
+                  <button
+                    className="primary"
+                    disabled={
+                      tracing &&
+                      map.vertices < (map.tool === "polyline" ? 2 : 3)
+                    }
+                    onClick={map.finish}
+                  >
+                    {tracing ? "Finish" : "Save"}
+                  </button>
+                )}
+                <button
+                  className="outline"
+                  onClick={() => {
+                    map.setTool("pan");
+                    setExpanded(false);
+                  }}
+                >
+                  {drawing ? "Cancel" : "Done"}
+                </button>
+              </div>
+            )}
+            {map.imageryLoading && view !== "blueprint" && (
+              <div className="map-loading glass" role="status">
+                Loading{" "}
+                {view === "satellite" ? "satellite imagery" : "street map"}…
+              </div>
+            )}
+            {map.tileError && view !== "blueprint" && (
+              <div className="tile-error">
+                Imagery is incomplete. Zoom out or try Street view to locate the
+                property.
+              </div>
+            )}
+          </section>
+          <Inspector
+            locked={locked}
+            selecting={!!selection || !!traceDraft}
+            p={p}
+            change={change}
+            tab={tab}
+            go={go}
+            area={area}
+            capacity={layout.panels?.length}
+            f={{
+              ...financials,
+              recommendedPanelCount: demand.recommendedPanelCount,
+            }}
+            tool={map.tool}
+            draw={draw}
+            manual={() => {
+              if (!p.manual)
+                change({ manual: p.savedManual?.[p.model] ?? panels });
+              setShowPanels(true);
+              map.setTool("place");
+              if (matchMedia("(max-width:700px)").matches) setExpanded(true);
+            }}
+            detect={detectionControls}
+            reviewActions={
+              tab === "Roof" && picked ? (
+                <>
+                  <button className="outline" onClick={clearSelection}>
+                    Reject result
+                  </button>
+                  <button className="primary" onClick={applyDetection}>
+                    Apply roof <ArrowRight />
+                  </button>
+                </>
+              ) : undefined
+            }
+            exportPlan={exportPlan}
+            busy={busy}
+          />
+        </div>
       </main>
+      {(notice || layout.error) && (
+        <div className="toast" role="status">
+          {notice || layout.error}
+        </div>
+      )}
+      {modal === "projects" && (
+        <Projects
+          library={library}
+          p={p}
+          close={close}
+          select={(item) => {
+            close();
+            open(item);
+          }}
+          rename={(name) => change({ name })}
+          create={home}
+          remove={remove}
+        />
+      )}
+      {modal === "export" && (
+        <Modal title="Export design" icon={<ArrowDownToLine />} close={close}>
+          <p>
+            {p.demo
+              ? "The sample uses illustrative imagery and coordinates. "
+              : ""}
+            Download the current roof, obstacles, and panel layout.
+          </p>
+          <button
+            className="list-item dialog-item"
+            disabled={exporting}
+            aria-labelledby="export-pdf"
+            aria-describedby="export-pdf-detail"
+            onClick={() => void exportDesign("pdf")}
+          >
+            <span className="item-emblem">
+              <ClipboardList />
+            </span>
+            <span className="item-label">
+              <strong id="export-pdf">PDF estimate</strong>
+              <small id="export-pdf-detail">Layout and savings report</small>
+            </span>
+            <ArrowDownToLine />
+          </button>
+          <button
+            className="list-item dialog-item"
+            disabled={exporting}
+            aria-labelledby="export-svg"
+            aria-describedby="export-svg-detail"
+            onClick={() => void exportDesign("svg")}
+          >
+            <span className="item-emblem">
+              <FileCode />
+            </span>
+            <span className="item-label">
+              <strong id="export-svg">SVG blueprint</strong>
+              <small id="export-svg-detail">
+                Scalable drawing of the design
+              </small>
+            </span>
+            <ArrowDownToLine />
+          </button>
+          {issue && <p role="alert">{issue}</p>}
+          <button
+            className="list-item dialog-item"
+            disabled={exporting}
+            aria-labelledby="export-geojson"
+            aria-describedby="export-geojson-detail"
+            onClick={() => void exportDesign("geojson")}
+          >
+            <span className="item-emblem">
+              <Layers />
+            </span>
+            <span className="item-label">
+              <strong id="export-geojson">GeoJSON geometry</strong>
+              <small id="export-geojson-detail">
+                Roof, exclusions, and panel coordinates
+              </small>
+            </span>
+            <ArrowDownToLine />
+          </button>
+          {exporting && <p role="status">Preparing download…</p>}
+        </Modal>
+      )}
     </div>
   );
 }

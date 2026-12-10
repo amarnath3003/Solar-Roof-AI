@@ -47,6 +47,7 @@ export interface ObstacleMarker {
   source: ElementSource;
   confidence?: number;
   estimatedHeightM?: number;
+  footprint?: GeoJSON.Polygon;
 }
 
 export interface PanelTypeDefinition {
@@ -85,10 +86,17 @@ export interface AutoRoofDetectionRequest {
   width: number;
   height: number;
   zoom: number;
+  projection?: "web-mercator";
   minRoofAreaPx?: number;
   minObstacleAreaPx?: number;
   roofConfidenceThreshold?: number;
   obstacleConfidenceThreshold?: number;
+}
+
+export interface AutoDetectedRoofLine {
+  id: string;
+  source: "face-seam" | "image-edge";
+  geometry: GeoJSON.LineString;
 }
 
 export interface AutoDetectedRoofPlane {
@@ -98,6 +106,7 @@ export interface AutoDetectedRoofPlane {
   aspectDegrees: number;
   areaSqM: number;
   geometry: GeoJSON.Polygon;
+  roofLines: AutoDetectedRoofLine[];
 }
 
 export interface AutoDetectedObstacle {
@@ -106,6 +115,8 @@ export interface AutoDetectedObstacle {
   obstacleType: string;
   estimatedHeightM: number;
   geometry: GeoJSON.Point;
+  footprint?: GeoJSON.Polygon;
+  source: "model" | "image-contrast";
 }
 
 export interface AutoDetectionMetadata {

@@ -1,8 +1,17 @@
 {
-  "rewrites": [
-    {
-      "source": "/gmaps-tiles/(.*)",
-      "destination": "https://mt0.google.com/$1"
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "installCommand": "npm ci",
+  "buildCommand": "npm run build",
+  "outputDirectory": "frontend/dist",
+  "functions": {
+    "api/roof_detection.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{frontend/**,node_modules/**,backend/tests/**,backend/ml/data/**,backend/ml/eval/**,backend/ml/runs/**,backend/ml/weights/**}"
     }
+  },
+  "rewrites": [
+    { "source": "/api/v1/roof/detect", "destination": "/api/roof_detection" },
+    { "source": "/health", "destination": "/api/roof_detection" }
   ]
 }

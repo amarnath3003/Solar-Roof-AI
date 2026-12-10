@@ -29,6 +29,8 @@ export type SolarFinancialInputs = {
   selectedPanelCount?: number | null;
   panelFootprintSqFt?: number | null;
   performanceRatio?: number;
+  annualYield?: number;
+  shadeLossFraction?: number;
 };
 
 export type SolarProjectionPoint = {
@@ -105,8 +107,8 @@ export function calculateSolarFinancials(inputs: SolarFinancialInputs): SolarFin
 
     const grossRoofSqFt = roofNetSqFt !== null && roofBlockedSqFt !== null ? roofNetSqFt + roofBlockedSqFt : null;
     const blockedRatio = grossRoofSqFt && grossRoofSqFt > 0 && roofBlockedSqFt !== null ? roofBlockedSqFt / grossRoofSqFt : 0;
-    const shadeLossRatio = Math.min(MAX_SHADE_LOSS, Math.max(0, blockedRatio * 0.6));
-    const effectiveYieldKwhPerKw = US_SOLAR_YIELD_KWH_PER_KW * performanceRatioApplied * (1 - shadeLossRatio);
+    const shadeLossRatio = Math.min(MAX_SHADE_LOSS, Math.max(0, inputs.shadeLossFraction ?? blockedRatio * 0.6));
+    const effectiveYieldKwhPerKw = Math.max(1,inputs.annualYield ?? US_SOLAR_YIELD_KWH_PER_KW) * performanceRatioApplied * (1 - shadeLossRatio);
 
     const monthlyUsageKwh = monthlyBill / energyCostPerKwh;
     const annualConsumptionKwh = monthlyUsageKwh * 12;

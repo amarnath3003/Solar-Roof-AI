@@ -4,8 +4,9 @@ FastAPI service for automatic roof inference from map snapshots.
 
 ## Run
 
-1. Create virtual environment (optional)
-2. Install dependencies (torch FIRST so ultralytics doesn't pull the CPU build):
+1. Create and activate a Python 3.10+ virtual environment.
+2. Install the appropriate PyTorch build, then install the backend dependencies.
+   - CPU: `python -m pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cpu`
    - GPU: `python -m pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124`
    - `python -m pip install -r requirements.txt`
    - `python -m pip install -r requirements-dev.txt` (for tests)
@@ -14,9 +15,9 @@ FastAPI service for automatic roof inference from map snapshots.
 
 Environment:
 
-- `CORS_ORIGINS` — comma-separated allowed origins (default: localhost:5173).
-- `LOG_LEVEL` — python logging level (default INFO).
-- `ROOF_ML_MODEL_PATH` — override the serving checkpoint path.
+- `CORS_ORIGINS` â€” comma-separated allowed origins (default: localhost:5173).
+- `LOG_LEVEL` â€” python logging level (default INFO).
+- `ROOF_ML_MODEL_PATH` â€” override the serving checkpoint path.
 
 `GET /health` reports `ml_model_loaded`; when false the server is running the
 OpenCV fallback only (no trained checkpoint, or the checkpoint failed to load).
@@ -63,3 +64,9 @@ When the ML path is active, response metadata `model` identifies the local segme
 - `warning_codes`: machine-readable quality/truncation warnings.
 - `warnings`: human-readable warning messages.
 - `estimated_metrics`: fields that are approximation-grade from 2D imagery.
+
+### Footprints and details
+
+The detector joins likely neighboring roof faces and ranks full-footprint candidates around the center of the request. Each candidate can include interior line suggestions. Obstacle results can include a footprint as well as the original point. Clients can choose an alternate outline and disable uncertain features. The image-based obstacle pass can miss small, obscured, or low-contrast objects.
+
+Browser clients can send `projection: "web-mercator"` when the selected image comes from a Leaflet map. Requests that omit it retain linear geographic interpolation.

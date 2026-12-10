@@ -209,11 +209,11 @@ function getVectorCompassDegrees(vector: XYPoint) {
 }
 
 function createSeasonDate(month: number, day: number, timeOfDay: number) {
-  const currentYear = new Date().getFullYear();
+  const currentYear = new Date().getUTCFullYear();
   const hours = Math.floor(timeOfDay);
   const minutes = Math.round((timeOfDay - hours) * 60);
 
-  return new Date(currentYear, month, day, hours, minutes, 0, 0);
+  return new Date(Date.UTC(currentYear, month, day, hours, minutes));
 }
 
 function createSolarSamples(origin: Coordinates) {
@@ -226,7 +226,7 @@ function createSolarSamples(origin: Coordinates) {
   ];
 
   seasonAnchors.forEach(({ month, day, weight: seasonWeight }) => {
-    for (let timeOfDay = 6; timeOfDay <= 18; timeOfDay += TIME_STEP_HOURS) {
+    for (let timeOfDay = 0; timeOfDay < 24; timeOfDay += TIME_STEP_HOURS) {
       const date = createSeasonDate(month, day, timeOfDay);
       const sunPosition = SunCalc.getPosition(date, origin.lat, origin.lng);
 
@@ -396,10 +396,10 @@ export function calculateSolarHeatmap(
 
   const shadowObstacles = createShadowObstacles(center, obstacleMarkers);
   const roofAreaSqM = polygonAreaSqM(roofPoints);
-  const cellSize = getCellSize(roofAreaSqM);
+  const bounds = getBounds(roofPoints);
+  const cellSize = Math.max(getCellSize(roofAreaSqM), (bounds.maxX-bounds.minX)/48,(bounds.maxY-bounds.minY)/48);
   const cellFootprint = cellSize * 0.88;
   const halfCell = cellFootprint / 2;
-  const bounds = getBounds(roofPoints);
   const totalAvailableWeight = solarSamples.reduce((sum, sample) => sum + sample.weight, 0);
   const cellResults: CellResult[] = [];
 

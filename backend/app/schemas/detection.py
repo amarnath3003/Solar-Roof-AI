@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -24,10 +26,11 @@ class MapBounds(BaseModel):
 class DetectionRequest(BaseModel):
     center: Coordinates
     bounds: MapBounds
-    snapshot_base64: str = Field(min_length=20)
+    snapshot_base64: str = Field(min_length=20, max_length=24 * 1024 * 1024)
     width: int = Field(gt=0, le=4096)
     height: int = Field(gt=0, le=4096)
     zoom: float = Field(default=19, ge=0, le=23)
+    projection: Literal["geographic", "web-mercator"] = "geographic"
     min_roof_area_px: int = Field(default=500, ge=50)
     min_obstacle_area_px: int = Field(default=35, ge=5)
     roof_confidence_threshold: float = Field(default=0.4, ge=0.0, le=1.0)
@@ -63,6 +66,17 @@ class PointGeometry(BaseModel):
     coordinates: list[float]
 
 
+class LineGeometry(BaseModel):
+    type: Literal["LineString"] = "LineString"
+    coordinates: list[list[float]]
+
+
+class RoofLine(BaseModel):
+    id: str
+    source: Literal["face-seam", "image-edge"]
+    geometry: LineGeometry
+
+
 class RoofPlane(BaseModel):
     id: str
     confidence: float = Field(ge=0.0, le=1.0)
@@ -70,6 +84,7 @@ class RoofPlane(BaseModel):
     aspect_degrees: float = Field(ge=0.0, le=360.0)
     area_sq_m: float = Field(ge=0.0)
     geometry: PolygonGeometry
+    roof_lines: list[RoofLine] = Field(default_factory=list)
 
 
 class Obstacle(BaseModel):
@@ -78,6 +93,8 @@ class Obstacle(BaseModel):
     obstacle_type: str
     estimated_height_m: float = Field(ge=0.0)
     geometry: PointGeometry
+    footprint: PolygonGeometry | None = None
+    source: Literal["model", "image-contrast"] = "model"
 
 
 class DetectionMetadata(BaseModel):

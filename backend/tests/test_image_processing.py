@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from app.schemas.detection import DetectionRequest
-from app.services import image_processing
+from app.services import ml_detector
 from app.services.image_processing import analyze_snapshot
 
 
@@ -36,7 +36,8 @@ def _request_payload(snapshot_base64: str, width: int, height: int) -> dict:
     }
 
 
-def test_analyze_snapshot_returns_consistent_metadata() -> None:
+def test_analyze_snapshot_returns_consistent_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ml_detector, "model_available", lambda: False)
     image = np.zeros((256, 256, 3), dtype=np.uint8)
     cv2.rectangle(image, (50, 60), (210, 200), (200, 200, 200), thickness=-1)
     cv2.rectangle(image, (100, 110), (130, 135), (60, 60, 60), thickness=-1)
@@ -66,7 +67,8 @@ def test_analyze_snapshot_rejects_invalid_snapshot_payload() -> None:
         analyze_snapshot(request)
 
 
-def test_analyze_snapshot_prioritizes_center_house_region() -> None:
+def test_analyze_snapshot_prioritizes_center_house_region(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ml_detector, "model_available", lambda: False)
     image = np.zeros((256, 256, 3), dtype=np.uint8)
 
     # Main house roof near center.
@@ -125,8 +127,6 @@ def _stub_ml_response(model: str = "roof-seg-yolo11-local"):
 
 
 def test_analyze_snapshot_uses_local_model_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.services import ml_detector
-
     image = np.zeros((256, 256, 3), dtype=np.uint8)
     cv2.rectangle(image, (70, 72), (188, 190), (205, 205, 205), thickness=-1)
     request = DetectionRequest(**_request_payload(_encode_png(image), 256, 256))
@@ -141,8 +141,6 @@ def test_analyze_snapshot_uses_local_model_when_available(monkeypatch: pytest.Mo
 
 
 def test_analyze_snapshot_falls_back_to_opencv_when_model_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.services import ml_detector
-
     image = np.zeros((256, 256, 3), dtype=np.uint8)
     cv2.rectangle(image, (70, 72), (188, 190), (205, 205, 205), thickness=-1)
     request = DetectionRequest(**_request_payload(_encode_png(image), 256, 256))

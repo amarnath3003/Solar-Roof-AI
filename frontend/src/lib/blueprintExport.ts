@@ -18,7 +18,6 @@ const PAGE_MARGIN = 34;
 type ExportBlueprintReportInput = {
   address: string;
   coordinates: Coordinates | null;
-  mapContainer: HTMLDivElement;
   roofElements: RoofElement[];
   obstacleMarkers: ObstacleMarker[];
   placedPanels: PlacedPanel[];
@@ -37,6 +36,7 @@ type ExportBlueprintReportInput = {
     height: number;
   } | null;
   downloadJson?: boolean;
+  svgOnly?:boolean;
 };
 
 type ExportBlueprintReportResult = {
@@ -135,7 +135,7 @@ function timestampForFile(date: Date) {
   return `${year}${month}${day}-${hour}${minute}${second}`;
 }
 
-function downloadBlob(blob: Blob, filename: string) {
+export function downloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -580,7 +580,7 @@ function drawVectorLayoutInPdf(
   });
 }
 
-function buildFeatureCollection(
+export function buildFeatureCollection(
   roofElements: RoofElement[],
   obstacleMarkers: ObstacleMarker[],
   placedPanels: PlacedPanel[],
@@ -617,6 +617,12 @@ function buildFeatureCollection(
     } as GeoJSON.Feature;
   });
 
+  const obstacleFootprints = obstacleMarkers.flatMap((marker): GeoJSON.Feature[] =>
+    marker.footprint ? [{
+      type:"Feature",geometry:marker.footprint,properties:{
+        exportEntity:"obstacle-footprint",obstacleId:marker.id,label:marker.label,source:marker.source,
+      },
+    }] : []);
   const panelFeatures = placedPanels.map((panel, index) => {
     return {
       ...panel.feature,
@@ -659,6 +665,7 @@ function buildFeatureCollection(
     features: [
       ...roofFeatures,
       ...obstacleFeatures,
+      ...obstacleFootprints,
       ...panelFeatures,
       ...exclusionZoneFeatures,
       ...primaryRoofFeature,
@@ -873,6 +880,11 @@ export async function exportBlueprintPitchReport(
   const pdfFileName = `${filePrefix}-${fileTimestamp}-pitch-report.pdf`;
   const svgFileName = `${filePrefix}-${fileTimestamp}-layout-vector.svg`;
   const layoutVector = buildLayoutVectorAsset(input, 1400, 900);
+  if(input.svgOnly){
+    if(!layoutVector)throw new Error("Draw a roof before exporting the blueprint.");
+    downloadBlob(new Blob([layoutVector.svgMarkup],{type:"image/svg+xml;charset=utf-8"}),svgFileName);
+    return {pdfFileName:"",jsonFileName:"",svgFileName};
+  }
   const featureCollection = buildFeatureCollection(
     input.roofElements,
     input.obstacleMarkers,
@@ -930,9 +942,6 @@ export async function exportBlueprintPitchReport(
     downloadBlob(new Blob([JSON.stringify(exportPayload, null, 2)], { type: "application/json" }), jsonFileName);
   }
 
-  if (layoutVector) {
-    downloadBlob(new Blob([layoutVector.svgMarkup], { type: "image/svg+xml;charset=utf-8" }), svgFileName);
-  }
 
   const { jsPDF: PdfConstructor } = await import("jspdf");
   const pdf = new PdfConstructor({
@@ -954,7 +963,7 @@ export async function exportBlueprintPitchReport(
     cursorY = PAGE_MARGIN;
   };
 
-  pdf.setTextColor(79, 70, 229);
+  pdf.setTextColor(62, 82, 37);
   pdf.setFont("helvetica", "bold");
   pdf.setFontSize(24);
   pdf.text("SOLAR ROOF AI", PAGE_MARGIN, cursorY);
@@ -962,7 +971,7 @@ export async function exportBlueprintPitchReport(
   pdf.setTextColor(100, 116, 139);
   pdf.setFont("helvetica", "normal");
   pdf.setFontSize(10);
-  pdf.text("INTELLIGENT SOLAR POTENTIAL REPORT", PAGE_MARGIN, cursorY + 14);
+  pdf.text("SOLAR DESIGN ESTIMATE", PAGE_MARGIN, cursorY + 14);
   
   cursorY += 36;
 
@@ -989,7 +998,7 @@ export async function exportBlueprintPitchReport(
   }
 
   ensureSpace(334);
-  drawSectionHeading(pdf, "Layout Comparison (Vector Blueprint vs Satellite)", PAGE_MARGIN, cursorY);
+  drawSectionHeading(pdf, "Roof layout and site context", PAGE_MARGIN, cursorY);
   cursorY += 10;
   const comparisonBoxHeight = 304;
   pdf.setDrawColor(203, 213, 225);
@@ -1007,7 +1016,7 @@ export async function exportBlueprintPitchReport(
     pdf.setFontSize(9);
     pdf.setTextColor(30, 41, 59);
     pdf.text("VECTOR BLUEPRINT", vectorX + 2, cursorY + 14);
-    pdf.text("SATELLITE PHOTO", satelliteX + 2, cursorY + 14);
+    pdf.text("SITE IMAGERY", satelliteX + 2, cursorY + 14);
 
     pdf.setFillColor(248, 250, 252);
     pdf.roundedRect(vectorX, panelY, columnWidth, panelHeight, 4, 4, "F");
@@ -1087,7 +1096,7 @@ export async function exportBlueprintPitchReport(
 
   cursorY += comparisonBoxHeight + 16;
 
-  const narrative = `This proposal models a ${input.plannerFinancials.activePanelCount}-panel ${panelType.label.toLowerCase()} system sized at ${formatNumber(input.plannerFinancials.installationSizeKw, 2)} kW. The plan offsets about ${formatPercent(input.plannerFinancials.energyCoveredDisplayPercent, 1)} of annual demand, delivers estimated 20-year savings of ${formatMoney(input.plannerFinancials.totalTwentyYearSavings)}, and reaches break-even in ${input.plannerFinancials.breakEvenCalendarYear ?? "the post-20-year horizon"}.`;
+  const narrative = `This proposal models a ${input.plannerFinancials.activePanelCount}-panel ${panelType.label.toLowerCase()} system sized at ${formatNumber(input.plannerFinancials.installationSizeKw, 2)} kW. The plan offsets about ${formatPercent(input.plannerFinancials.energyCoveredDisplayPercent, 1)} of annual demand, delivers estimated 20-year savings of ${formatMoney(input.plannerFinancials.totalTwentyYearSavings)}, and ${input.plannerFinancials.breakEvenCalendarYear ? "reaches break-even in "+input.plannerFinancials.breakEvenCalendarYear : "does not break even within 20 years"}.`;
   const narrativeLines = pdf.splitTextToSize(narrative, contentWidth);
   ensureSpace(narrativeLines.length * 12 + 10);
   pdf.setFont("helvetica", "normal");
@@ -1151,12 +1160,8 @@ export async function exportBlueprintPitchReport(
 
   ensureSpace(24);
   const packageSummaryLines = [
-    "Export package includes:",
-    "- Vector blueprint and satellite house imagery",
-    "- System sizing and financial highlight summary",
-    "- 20-year cost projection chart",
-    `SVG file: ${layoutVector ? svgFileName : "Not generated"}`,
-    `JSON file: ${jsonFileName}`,
+    "Planning estimate only. Confirm dimensions, setbacks, structure and local requirements with an installer.",
+    `Assumed yield ${input.plannerInputs.annualYield ?? 1450} kWh/kW/year before losses, performance ratio ${input.plannerFinancials.performanceRatioApplied}, electricity ${formatMoney(input.plannerInputs.energyCostPerKwh)}/kWh. Rates rise 3% annually and generation declines 0.5% annually. No export credits, financing or maintenance costs included.`,
   ];
   const wrappedPackageSummary = packageSummaryLines.flatMap((line) => pdf.splitTextToSize(line, contentWidth));
   ensureSpace(wrappedPackageSummary.length * 12 + 8);

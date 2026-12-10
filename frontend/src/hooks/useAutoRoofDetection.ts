@@ -1,17 +1,20 @@
 import { useCallback, useState } from "react";
-import { AutoRoofDetectionRequest, AutoRoofDetectionResult } from "@/types";
+import {
+  AutoDetectedRoofLine,
+  AutoDetectedObstacle,
+  AutoRoofDetectionRequest,
+  AutoRoofDetectionResult,
+} from "@/types";
 
 /**
- * Roof detection now runs against our own backend ML model
- * (POST /api/v1/roof/detect) instead of the external Roboflow workflow.
- * The API key is gone from the browser and no third-party service is called.
- *
- * Set VITE_BACKEND_URL to point at the backend (defaults to localhost:8000 for
- * local dev). The backend returns a geo-referenced DetectionResponse whose roof
- * outlines are already straightened into vector-like polygons.
+ * Use the same-origin detection API in production, or a separate FastAPI
+ * server configured with VITE_BACKEND_URL. Local dev defaults to port 8000.
  */
 
-const BACKEND_URL = (import.meta.env.VITE_BACKEND_URL ?? "http://localhost:8000").replace(/\/$/, "");
+const BACKEND_URL = (
+  import.meta.env.VITE_BACKEND_URL ||
+  (import.meta.env.DEV ? "http://localhost:8000" : "")
+).replace(/\/$/, "");
 const DETECT_ENDPOINT = `${BACKEND_URL}/api/v1/roof/detect`;
 
 type BackendPolygon = { type: "Polygon"; coordinates: number[][][] };
@@ -24,6 +27,7 @@ type BackendRoofPlane = {
   aspect_degrees: number;
   area_sq_m: number;
   geometry: BackendPolygon;
+  roof_lines?: AutoDetectedRoofLine[];
 };
 
 type BackendObstacle = {
@@ -32,6 +36,8 @@ type BackendObstacle = {
   obstacle_type: string;
   estimated_height_m: number;
   geometry: BackendPoint;
+  footprint?: BackendPolygon | null;
+  source?: AutoDetectedObstacle["source"];
 };
 
 type BackendMetadata = {
@@ -64,7 +70,7 @@ function toBackendRequest(request: AutoRoofDetectionRequest) {
   const minRoofAreaPx = Math.max(50, request.minRoofAreaPx ?? 500);
   const minObstacleAreaPx = Math.min(
     minRoofAreaPx - 1,
-    Math.max(5, request.minObstacleAreaPx ?? 35)
+    Math.max(5, request.minObstacleAreaPx ?? 35),
   );
 
   return {
@@ -79,14 +85,23 @@ function toBackendRequest(request: AutoRoofDetectionRequest) {
     width: request.width,
     height: request.height,
     zoom: request.zoom,
+    projection: request.projection ?? "geographic",
     min_roof_area_px: minRoofAreaPx,
     min_obstacle_area_px: minObstacleAreaPx,
-    roof_confidence_threshold: Math.max(0, Math.min(1, request.roofConfidenceThreshold ?? 0.4)),
-    obstacle_confidence_threshold: Math.max(0, Math.min(1, request.obstacleConfidenceThreshold ?? 0.45)),
+    roof_confidence_threshold: Math.max(
+      0,
+      Math.min(1, request.roofConfidenceThreshold ?? 0.4),
+    ),
+    obstacle_confidence_threshold: Math.max(
+      0,
+      Math.min(1, request.obstacleConfidenceThreshold ?? 0.45),
+    ),
   };
 }
 
-function mapBackendResponse(payload: BackendDetectionResponse): AutoRoofDetectionResult {
+function mapBackendResponse(
+  payload: BackendDetectionResponse,
+): AutoRoofDetectionResult {
   return {
     roofPlanes: payload.roof_planes.map((plane) => ({
       id: plane.id,
@@ -95,6 +110,7 @@ function mapBackendResponse(payload: BackendDetectionResponse): AutoRoofDetectio
       aspectDegrees: plane.aspect_degrees,
       areaSqM: plane.area_sq_m,
       geometry: plane.geometry,
+      roofLines: plane.roof_lines ?? [],
     })),
     obstacles: payload.obstacles.map((obstacle) => ({
       id: obstacle.id,
@@ -102,6 +118,8 @@ function mapBackendResponse(payload: BackendDetectionResponse): AutoRoofDetectio
       obstacleType: obstacle.obstacle_type,
       estimatedHeightM: obstacle.estimated_height_m,
       geometry: obstacle.geometry,
+      footprint: obstacle.footprint ?? undefined,
+      source: obstacle.source ?? "model",
     })),
     metadata: {
       processingMs: payload.metadata.processing_ms,
@@ -122,7 +140,9 @@ function mapBackendResponse(payload: BackendDetectionResponse): AutoRoofDetectio
 
 function toErrorMessage(error: unknown): string {
   if (error instanceof TypeError) {
-    return `Cannot reach the roof detection backend at ${BACKEND_URL}. Start it with "python -m uvicorn app.main:app" (see backend/README.md) or set VITE_BACKEND_URL.`;
+    return import.meta.env.DEV
+      ? `Cannot reach the roof detection backend at ${BACKEND_URL}. Start the local API or set VITE_BACKEND_URL.`
+      : "The roof detection service is unavailable. Try again or trace the roof on the map.";
   }
   if (error instanceof Error) {
     return error.message;
@@ -134,35 +154,43 @@ export function useAutoRoofDetection() {
   const [isDetecting, setIsDetecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const detectFromSnapshot = useCallback(async (request: AutoRoofDetectionRequest) => {
-    setIsDetecting(true);
-    setError(null);
+  const detectFromSnapshot = useCallback(
+    async (request: AutoRoofDetectionRequest) => {
+      setIsDetecting(true);
+      setError(null);
 
-    try {
-      const response = await fetch(DETECT_ENDPOINT, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(toBackendRequest(request)),
-      });
+      try {
+        const response = await fetch(DETECT_ENDPOINT, {
+          method: "POST",
+          signal: AbortSignal.timeout(60000),
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(toBackendRequest(request)),
+        });
 
-      if (!response.ok) {
-        const detail = await response
-          .json()
-          .then((body: { detail?: string }) => body.detail)
-          .catch(() => null);
-        throw new Error(detail ?? `Roof detection failed (${response.status}).`);
+        if (!response.ok) {
+          const detail = await response
+            .json()
+            .then((body: { detail?: string }) => body.detail)
+            .catch(() => null);
+          throw new Error(
+            typeof detail === "string"
+              ? detail
+              : `Roof detection failed (${response.status}). Try a smaller crop.`,
+          );
+        }
+
+        const payload = (await response.json()) as BackendDetectionResponse;
+        return mapBackendResponse(payload);
+      } catch (requestError) {
+        const message = toErrorMessage(requestError);
+        setError(message);
+        throw new Error(message);
+      } finally {
+        setIsDetecting(false);
       }
-
-      const payload = (await response.json()) as BackendDetectionResponse;
-      return mapBackendResponse(payload);
-    } catch (requestError) {
-      const message = toErrorMessage(requestError);
-      setError(message);
-      throw new Error(message);
-    } finally {
-      setIsDetecting(false);
-    }
-  }, []);
+    },
+    [],
+  );
 
   const clearError = useCallback(() => {
     setError(null);

@@ -1,0 +1,6 @@
+# Dependencies for the hosted OpenCV detector. The local ML service uses backend/requirements.txt.
+fastapi==0.115.12
+numpy==2.2.5
+opencv-python-headless==4.11.0.86
+pydantic==2.11.3
+shapely==2.0.6

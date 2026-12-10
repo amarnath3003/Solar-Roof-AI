@@ -1,0 +1,257 @@
+.start {
+  min-height: 100dvh;
+  background: var(--bg);
+}
+
+.start .topbar {
+  position: relative;
+  z-index: 2;
+  justify-content: space-between;
+  padding-inline: clamp(20px, 5vw, 72px);
+  border-bottom-color: transparent;
+  background: #060a15;
+}
+
+.start-main {
+  padding-bottom: 36px;
+}
+
+.start-hero {
+  position: relative;
+  isolation: isolate;
+  min-height: clamp(572px, 75dvh, 760px);
+  padding: clamp(64px, 12dvh, 132px) 24px 140px;
+}
+
+.start-atmosphere {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+  background: radial-gradient(ellipse at 50% 91%, #15345d, transparent 61%);
+}
+
+.start-atmosphere img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 54%;
+}
+
+.start-atmosphere::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+  background: linear-gradient(
+    to bottom,
+    #060a15 0%,
+    #060a15dd 16%,
+    #060a1580 39%,
+    transparent 68%,
+    #060a15 100%
+  );
+}
+
+.start-body {
+  max-width: 660px;
+  margin: 0 auto;
+  text-align: center;
+}
+
+.start-body h1 {
+  max-width: 100%;
+  color: #f6faff;
+  font-size: clamp(3.35rem, 6vw, 5.85rem);
+  font-weight: 465;
+  letter-spacing: -0.064em;
+  line-height: 0.99;
+}
+
+.start-body h1 span {
+  display: block;
+  color: #a7d5fa;
+}
+
+.start-body > p {
+  max-width: 35rem;
+  margin: 20px auto 28px;
+  color: #bbcbdf;
+  font-size: clamp(0.92rem, 1.3vw, 1.07rem);
+  text-wrap: balance;
+}
+
+.start-body .property-search,
+.start-body .resume {
+  width: min(100%, 536px);
+  margin-inline: auto;
+}
+
+.start-body .property-search {
+  text-align: center;
+}
+
+.start-body .search-results {
+  margin-inline: 0;
+}
+
+.start-body .search-status {
+  width: fit-content;
+  margin: 8px auto 0;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: #101c30;
+  color: #d9e8f9;
+}
+
+.start-body .resume {
+  min-height: 54px;
+  margin-top: 12px;
+  padding: 8px 12px;
+  justify-content: flex-start;
+  background: #101c30f5;
+  border-color: #344b68;
+  text-align: start;
+}
+
+.resume span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.resume small {
+  display: block;
+}
+
+.sample-pane {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: 162px minmax(0, 1fr);
+  width: min(calc(100% - 48px), 594px);
+  margin: -36px auto 0;
+  overflow: hidden;
+  background: #0d1728;
+  border: 1px solid #314965;
+  border-radius: 21px;
+  box-shadow:
+    inset 0 1px 0 #badeff26,
+    0 18px 40px #0206117d;
+}
+
+.sample-image-wrap {
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  isolation: isolate;
+  border-right: 1px solid #314965;
+  min-height: 92px;
+  background: #14233a;
+}
+
+.sample-image-wrap img,
+.sample-outline {
+  grid-area: 1 / 1;
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.sample-image-wrap {
+  position: relative;
+}
+
+.sample-image-wrap img,
+.sample-outline {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -47%);
+}
+
+.sample-image-wrap img {
+  filter: saturate(0.8) brightness(0.82);
+}
+
+.sample-outline {
+  fill: none;
+}
+
+.sample-roof-edge {
+  stroke: var(--map-roof, #a6d9ff);
+  stroke-width: 4.5;
+  fill: #a6d9ff22;
+}
+
+.sample-modules rect {
+  stroke: #d4eaff;
+  stroke-width: 1.65;
+  fill: url(#sample-cells);
+}
+
+.sample-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px 16px;
+}
+
+.sample-footer strong,
+.sample-footer small {
+  display: block;
+}
+
+.sample-footer button {
+  flex: none;
+  padding-inline: 10px;
+}
+
+.sample-footer button svg {
+  width: 15px;
+  height: 15px;
+}
+
+@media (max-width: 640px) {
+  .start-hero {
+    min-height: clamp(504px, 68dvh, 660px);
+    padding: clamp(60px, 12dvh, 95px) 16px 100px;
+  }
+
+  .start-atmosphere img {
+    object-position: 54% 50%;
+  }
+
+  .start-body h1 {
+    font-size: clamp(3.05rem, 12vw, 4.4rem);
+  }
+
+  .start-body > p {
+    margin: 16px auto 22px;
+    max-width: 31ch;
+  }
+
+  .sample-pane {
+    grid-template-columns: clamp(78px, 24vw, 148px) minmax(0, 1fr);
+    width: calc(100% - 32px);
+  }
+
+  .sample-image-wrap img,
+  .sample-outline {
+    width: 140%;
+  }
+
+  .sample-footer {
+    align-items: flex-start;
+    flex-direction: column;
+    justify-content: center;
+    gap: 7px;
+    padding: 10px 12px;
+  }
+
+  .sample-footer button {
+    min-height: 37px;
+  }
+}

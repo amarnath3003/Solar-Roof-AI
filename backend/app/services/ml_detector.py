@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import time
-import uuid
 from typing import List, Optional, Tuple
 
 import cv2
@@ -24,22 +22,20 @@ from app.schemas.detection import (
     DetectionRequest,
     DetectionResponse,
     Obstacle,
-    PointGeometry,
-    PolygonGeometry,
     RoofPlane,
 )
 from app.services.image_processing import (
     PixelToGeoContext,
     _area_px_to_sq_m,
-    _bbox_iou,
-    _estimate_obstacle_height_m,
     _estimate_slope,
     _image_quality_score,
-    _pixel_to_geo,
     _prepare_grayscale,
 )
 from ml import config as ml_config
-from ml.vectorize import mask_to_polygon, polygon_area_px
+from app.services.roof_refinement import (
+    combine_footprints, contrast_obstacles, ellipse, exterior, geo_polygon, make_obstacle,
+    pixel_ring, roof_lines,
+)
 
 _MODEL_NAME = "roof-seg-yolo11-local"
 
@@ -73,7 +69,7 @@ def analyze_snapshot_ml(
 
     instances = segmenter.predict(
         image,
-        conf=min(req.roof_confidence_threshold, req.obstacle_confidence_threshold, 0.25),
+        conf=max(0.10, min(req.roof_confidence_threshold, req.obstacle_confidence_threshold, 0.18)),
         imgsz=_infer_imgsz(source_width, source_height),
     )
 
@@ -84,31 +80,80 @@ def analyze_snapshot_ml(
         south=req.bounds.south,
         east=req.bounds.east,
         north=req.bounds.north,
+        projection=req.projection,
     )
 
-    roof_raw: List[Tuple[RoofPlane, Tuple[int, int, int, int], float]] = []
-    obstacle_raw: List[Tuple[Obstacle, float]] = []
-    roof_candidate_count = 0
-    obstacle_candidate_count = 0
-
-    for inst in instances:
-        if inst.category == "obstacle":
-            obstacle_candidate_count += 1
-            obstacle = _build_obstacle(inst, req, ctx, source_width, source_height)
-            if obstacle is not None:
-                obstacle_raw.append((obstacle, inst.confidence))
+    faces = [
+        (item.mask, item.confidence)
+        for item in instances
+        if item.category == "roof" and item.confidence >= req.roof_confidence_threshold
+        and cv2.countNonZero(item.mask) >= req.min_roof_area_px
+    ]
+    roof_candidate_count = sum(item.category == "roof" for item in instances)
+    obstacle_candidate_count = sum(item.category == "obstacle" for item in instances)
+    footprint_candidates = combine_footprints(image, faces, min(6, req.max_roof_planes))
+    roof_planes: list[RoofPlane] = []
+    obstacle_roofs = np.zeros((source_height, source_width), np.uint8)
+    raw_gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    for i, candidate in enumerate(footprint_candidates):
+        contour = exterior(candidate.mask)
+        ring = pixel_ring(candidate.mask, snap=True)
+        if contour is None or ring is None:
             continue
-
-        # Treat "roof" and unknown/"other" masks as roof planes; the model was
-        # trained on roofs so an unmatched class is far more likely a roof face.
-        roof_candidate_count += 1
-        plane_bbox = _build_roof_plane(inst, req, ctx, gray, source_width, source_height)
-        if plane_bbox is not None:
-            roof_raw.append(plane_bbox)
-
-    roof_planes = _dedupe_and_rank(roof_raw, req.max_roof_planes)
-    obstacle_raw.sort(key=lambda item: item[1], reverse=True)
-    obstacles = [obs for obs, _ in obstacle_raw[: req.max_obstacles]]
+        # Details use the same vectorized footprint that the browser applies.
+        vector_mask = cv2.fillPoly(np.zeros_like(candidate.mask), [np.rint(ring).astype(np.int32)], 255)
+        roof_id = f"roof_{i}"
+        pitch, aspect = _estimate_slope(gray, contour)
+        roof_planes.append(RoofPlane(
+            id=roof_id, confidence=round(candidate.confidence, 3),
+            estimated_pitch_degrees=pitch, aspect_degrees=aspect,
+            area_sq_m=round(_area_px_to_sq_m(cv2.countNonZero(vector_mask), req, source_width, source_height), 2),
+            geometry=geo_polygon(ring, ctx),
+            roof_lines=roof_lines(raw_gray, vector_mask, candidate.faces, ctx, roof_id),
+        ))
+        obstacle_roofs |= vector_mask
+    obstacles: list[Obstacle] = []
+    occupied = np.zeros_like(obstacle_roofs)
+    lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+    for item in sorted(instances, key=lambda item: item.confidence, reverse=True):
+        if item.category != "obstacle" or item.confidence < max(0.18, req.obstacle_confidence_threshold - 0.3):
+            continue
+        clipped = item.mask & obstacle_roofs
+        area = cv2.countNonZero(clipped)
+        if area < req.min_obstacle_area_px or area < 0.45 * cv2.countNonZero(item.mask):
+            continue
+        if cv2.countNonZero(clipped & occupied) > 0.45 * area:
+            continue
+        confidence = item.confidence
+        if confidence < req.obstacle_confidence_threshold:
+            radius = max(3, min(15, round(area ** 0.5 * 0.27)))
+            margin = (cv2.dilate(clipped, ellipse(radius)) > 0) & (clipped == 0) & (obstacle_roofs > 0)
+            if np.count_nonzero(margin) < 12:
+                continue
+            difference = np.median(lab[clipped > 0], axis=0) - np.median(lab[margin], axis=0)
+            # A weak model response needs independent colour/brightness support.
+            contrast = float(np.linalg.norm(difference))
+            contour = exterior(clipped)
+            (_, _), (w, h), _ = cv2.minAreaRect(contour)
+            rectangular = area / max(1, w * h)
+            broad_rectangle = (area >= cv2.countNonZero(obstacle_roofs) * 0.025
+                               and rectangular >= 0.78 and contrast >= 15
+                               and min(w, h) > 10 and max(w, h) / min(w, h) < 4)
+            confidence = min(0.78, confidence + max(0, contrast - 5) / 105 + (0.13 if broad_rectangle else 0))
+            if confidence < req.obstacle_confidence_threshold:
+                continue
+        entry = make_obstacle(clipped, confidence, "model", item.label, req, ctx, f"ml_obstacle_{len(obstacles)}")
+        if entry:
+            obstacles.append(entry)
+            occupied |= clipped
+        if len(obstacles) >= req.max_obstacles:
+            break
+    if len(obstacles) < req.max_obstacles and roof_planes:
+        # Contrast proposals are secondary. The primary footprint supplies the
+        # search area, so trees and vehicles outside the target are ignored.
+        more = contrast_obstacles(raw_gray, footprint_candidates[0].mask, req, ctx, "visual", occupied)
+        obstacles.extend(more[:req.max_obstacles - len(obstacles)])
+        obstacle_candidate_count += len(more)
 
     _append_warnings(
         warning_codes,
@@ -176,110 +221,6 @@ def _infer_imgsz(width: int, height: int) -> int:
     # Round up to a multiple of 32 within the model's comfortable range.
     target = min(1280, max(640, ((longest + 31) // 32) * 32))
     return int(target)
-
-
-def _build_roof_plane(
-    inst,
-    req: DetectionRequest,
-    ctx: PixelToGeoContext,
-    gray: np.ndarray,
-    width: int,
-    height: int,
-) -> Optional[Tuple[RoofPlane, Tuple[int, int, int, int], float]]:
-    if inst.confidence < req.roof_confidence_threshold:
-        return None
-
-    ring_px = mask_to_polygon(inst.mask, simplify_frac=0.012, snap_tolerance_deg=16.0,
-                              min_area_px=float(req.min_roof_area_px))
-    if not ring_px or len(ring_px) < 3:
-        return None
-
-    area_px = polygon_area_px(ring_px)
-    if area_px < req.min_roof_area_px:
-        return None
-
-    contours, _ = cv2.findContours(inst.mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if contours:
-        pitch_deg, aspect_deg = _estimate_slope(gray, max(contours, key=cv2.contourArea))
-    else:
-        pitch_deg, aspect_deg = 12.0, _aspect_from_ring(ring_px)
-
-    ring = [_pixel_to_geo(pt, ctx) for pt in ring_px]
-    if len(ring) < 3:
-        return None
-    ring.append(ring[0])
-
-    plane = RoofPlane(
-        id=f"roof_{uuid.uuid4().hex[:8]}",
-        confidence=round(float(inst.confidence), 3),
-        estimated_pitch_degrees=float(pitch_deg),
-        aspect_degrees=float(aspect_deg),
-        area_sq_m=round(_area_px_to_sq_m(area_px, req, width, height), 2),
-        geometry=PolygonGeometry(coordinates=[ring]),
-    )
-    ranking = inst.confidence + 0.10 * min(area_px / float(width * height), 1.0)
-    return plane, inst.bbox, ranking
-
-
-def _build_obstacle(
-    inst,
-    req: DetectionRequest,
-    ctx: PixelToGeoContext,
-    width: int,
-    height: int,
-) -> Optional[Obstacle]:
-    if inst.confidence < req.obstacle_confidence_threshold:
-        return None
-
-    moments = cv2.moments(inst.mask, binaryImage=True)
-    if moments["m00"] == 0:
-        return None
-    cx = moments["m10"] / moments["m00"]
-    cy = moments["m01"] / moments["m00"]
-    area_px = float(moments["m00"])
-    if area_px < req.min_obstacle_area_px:
-        return None
-
-    location = _pixel_to_geo((cx, cy), ctx)
-    estimated_height = _estimate_obstacle_height_m(area_px)
-    return Obstacle(
-        id=f"obstacle_{uuid.uuid4().hex[:8]}",
-        confidence=round(float(inst.confidence), 3),
-        obstacle_type=inst.label or "rooftop-obstacle",
-        estimated_height_m=round(estimated_height, 2),
-        geometry=PointGeometry(coordinates=location),
-    )
-
-
-def _dedupe_and_rank(
-    roof_raw: List[Tuple[RoofPlane, Tuple[int, int, int, int], float]],
-    max_planes: int,
-) -> List[RoofPlane]:
-    roof_raw.sort(key=lambda item: item[2], reverse=True)
-    selected_bboxes: List[Tuple[int, int, int, int]] = []
-    planes: List[RoofPlane] = []
-    for plane, bbox, _ in roof_raw:
-        if any(_bbox_iou(bbox, existing) > 0.70 for existing in selected_bboxes):
-            continue
-        selected_bboxes.append(bbox)
-        planes.append(plane)
-        if len(planes) >= max_planes:
-            break
-    return planes
-
-
-def _aspect_from_ring(ring_px) -> float:
-    longest = 0.0
-    angle = 0.0
-    n = len(ring_px)
-    for i in range(n):
-        x1, y1 = ring_px[i]
-        x2, y2 = ring_px[(i + 1) % n]
-        length = math.hypot(x2 - x1, y2 - y1)
-        if length > longest:
-            longest = length
-            angle = (math.degrees(math.atan2(-(y2 - y1), x2 - x1)) + 360.0) % 360.0
-    return round(angle, 2)
 
 
 def _append_warnings(
